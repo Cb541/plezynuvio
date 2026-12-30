@@ -72,3 +72,29 @@ enum NuvioSpatialAudioPolicy {
         return .none
     }
 }
+
+/// Coalesce a burst of seek/preview events. An interrupted buffer is invalid
+/// immediately, but a new one is only useful after MPV's destination settles.
+struct NuvioSpatialSeekRecovery {
+    private(set) var pending = false
+    private var restartAfter: Double = 0
+    static let settleInterval: Double = 0.45
+
+    /// True only for the first interruption in a seek burst. Later events
+    /// extend the quiet period without repeatedly tearing down the renderer.
+    mutating func interrupt(now: Double) -> Bool {
+        let first = !pending
+        pending = true
+        restartAfter = now + Self.settleInterval
+        return first
+    }
+
+    func canRestart(now: Double, seeking: Bool) -> Bool {
+        pending && !seeking && now >= restartAfter
+    }
+
+    mutating func reset() {
+        pending = false
+        restartAfter = 0
+    }
+}

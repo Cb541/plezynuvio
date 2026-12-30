@@ -14,6 +14,8 @@ protocol NuvioSpatialSession: AnyObject {
     func prepare(at second: Double)
     func synchronize(to second: Double, playing: Bool) -> Bool
     func suspend()
+    /// Cancel obsolete audio packets while retaining the selected track/container.
+    func cancelPreparation()
     func stop()
 }
 
@@ -201,6 +203,10 @@ final class NuvioSpatialAudioSession: NuvioSpatialSession {
         if running { synchronizer?.rate = 0 }
         running = false
         emptySince = nil
+    }
+
+    func cancelPreparation() {
+        resetTimeline()
     }
 
     func stop() {

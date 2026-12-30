@@ -312,7 +312,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
     private var spatialMuteInstalled = false
     private var spatialHolding = false
     private var spatialResumeAfterHold = false
-    private var spatialSeekPending = false
+    private var spatialSeekRecovery = NuvioSpatialSeekRecovery()
     private var spatialMPVSeeking = false
     private var spatialCachePaused = false
     private var spatialLastUIUpdate: TimeInterval = 0
@@ -662,6 +662,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         guard !resumeButton.isHidden, offeredResumePosition >= 20,
               let playbackCore = core else { return }
         let seconds = offeredResumePosition
+        deferSpatialPreparationForSeek()
         dismissResumeOffer()
         currentSeconds = seconds
         refreshLabels()
@@ -1380,9 +1381,8 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
                 self.scheduleAudioMetadata()
             case "seeking":
                 self.spatialMPVSeeking = (value as? NSNumber)?.boolValue ?? false
-                if self.spatialMPVSeeking {
-                    self.spatialSession?.suspend()
-                    self.spatialSeekPending = self.spatialPhase == .active
+                if self.spatialMPVSeeking || self.spatialSeekRecovery.pending {
+                    self.deferSpatialPreparationForSeek()
                 }
             case "paused-for-cache":
                 self.spatialCachePaused = (value as? NSNumber)?.boolValue ?? false
@@ -2856,6 +2856,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         currentSeconds = dest
         committedSeekTarget = dest
         committedSeekDate = Date()
+        deferSpatialPreparationForSeek()
         core.command(["seek", String(format: "%.3f", dest), "absolute"])
         refreshLabels()
     }
@@ -3062,6 +3063,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         stopShowingThumbnail(resumeAfterRestore: shouldResume)
         PlayerStartupDiagnostics.clear()
         if shouldResume && !wasUsingMainDecoder {
+            if spatialHolding { spatialResumeAfterHold = true }
             core?.setProperty("pause", value: "no")
             playing = true
         }
@@ -3866,18 +3868,57 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
                 }, onFailure: { [weak self, weak core] reason in
                     guard let self, let core, self.core === core,
                           self.spatialOperation == operation else { return }
+                    // A render failure racing a seek may belong to a now
+                    // obsolete timeline. Try the final position once instead.
+                    if self.spatialSeekOutstanding || self.spatialSeekRecovery.pending {
+                        self.deferSpatialPreparationForSeek()
+                        return
+                    }
                     self.stopSpatialAudio(message: reason + " Using PCM.")
                 })
             self.prepareSpatialAtCurrentPosition()
         }
     }
 
-    private func prepareSpatialAtCurrentPosition() {
-        guard let core, let session = spatialSession, !spatialHolding else { return }
+    private var spatialSeekOutstanding: Bool {
+        spatialMPVSeeking || targetSeconds != nil || mainFramePreviewOrigin != nil ||
+            mainFramePreviewRestoreTarget != nil || committedSeekTarget != nil ||
+            lockedSeekDirection != 0 || isTouchScrubbing
+    }
+
+    private func deferSpatialPreparationForSeek() {
+        guard spatialPhase != .off else { return }
+        let first = spatialSeekRecovery.interrupt(now: ProcessInfo.processInfo.systemUptime)
+        guard first else { return }
+        // Invalidate both the controller callbacks and the separate decoder's
+        // generation. A late ready callback cannot activate the old timeline.
+        // Keep the logical playback hold and its intended resume/pause state;
+        // the seek controls still decide the destination.
+        spatialPreparationID += 1
+        spatialSession?.cancelPreparation()
         spatialPhase = .preparing
-        spatialSeekPending = false
+        audioSettingsMessage = "Seeking… TrueHD Atmos will rebuffer automatically"
+        refreshAudioSettingsRows()
+    }
+
+    private func prepareSpatialAtCurrentPosition() {
+        guard let core, let session = spatialSession else { return }
+        if spatialSeekOutstanding {
+            deferSpatialPreparationForSeek()
+            return
+        }
+        if spatialSeekRecovery.pending {
+            guard spatialSeekRecovery.canRestart(now: ProcessInfo.processInfo.systemUptime,
+                                                 seeking: false) else { return }
+        } else if spatialHolding {
+            return
+        }
+        spatialPhase = .preparing
+        // An interrupted hold remembers whether the viewer was playing before
+        // preparation. Do not mistake our own pause for the user's intention.
+        if !spatialHolding { spatialResumeAfterHold = !core.isPaused }
+        spatialSeekRecovery.reset()
         spatialHolding = true
-        spatialResumeAfterHold = !core.isPaused
         session.suspend()
         audioSettingsMessage = "Preparing TrueHD Atmos · playback will continue when ready"
         refreshAudioSettingsRows()
@@ -3886,12 +3927,18 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         let preparationID = spatialPreparationID
         DispatchQueue.main.asyncAfter(deadline: .now() + 32) { [weak self, weak core] in
             guard let self, let core, self.core === core, self.spatialOperation == operation,
-                  self.spatialPreparationID == preparationID, self.spatialHolding else { return }
+                  self.spatialPreparationID == preparationID, self.spatialHolding,
+                  !self.spatialSeekRecovery.pending else { return }
             self.stopSpatialAudio(message: "Spatial audio timed out; using PCM.")
         }
         core.setPropertyAsync("pause", value: "yes") { [weak self, weak core] result in
-            guard let self, let core, self.core === core,
-                  self.spatialOperation == operation, self.spatialHolding else { return }
+            guard let self, let core, self.core === core, self.spatialOperation == operation,
+                  self.spatialPreparationID == preparationID, self.spatialHolding,
+                  !self.spatialSeekRecovery.pending else { return }
+            if self.spatialSeekOutstanding {
+                self.deferSpatialPreparationForSeek()
+                return
+            }
             if case .failure = result {
                 self.stopSpatialAudio(message: "Could not pause video for spatial synchronization.")
                 return
@@ -3902,10 +3949,22 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
     }
 
     private func finishSpatialPreparation(_ core: MpvPlayerCore) {
-        guard spatialHolding, spatialPhase == .preparing, spatialSession?.ready == true else { return }
+        guard spatialHolding, spatialPhase == .preparing, spatialSession?.ready == true,
+              !spatialSeekRecovery.pending else { return }
+        if spatialSeekOutstanding {
+            deferSpatialPreparationForSeek()
+            return
+        }
         let operation = spatialOperation
+        let preparationID = spatialPreparationID
         func finish() {
-            guard self.core === core, self.spatialOperation == operation, self.spatialHolding else { return }
+            guard self.core === core, self.spatialOperation == operation,
+                  self.spatialPreparationID == preparationID, self.spatialHolding,
+                  !self.spatialSeekRecovery.pending else { return }
+            if self.spatialSeekOutstanding {
+                self.deferSpatialPreparationForSeek()
+                return
+            }
             let resume = self.spatialResumeAfterHold
             self.spatialHolding = false
             self.spatialResumeAfterHold = false
@@ -3914,20 +3973,23 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
             if resume {
                 core.setProperty("pause", value: "no")
                 self.playing = true
+            } else if !core.isPaused {
+                // A seek can briefly unpause the decoder; honor a deliberate
+                // pause requested while the new spatial buffer was preparing.
+                core.setProperty("pause", value: "yes")
+                self.playing = false
             }
             self.refreshAudioSettingsRows()
         }
-        if spatialMuteInstalled {
-            finish()
-        } else {
-            // Mark before submitting mute so cancellation can always undo it.
-            spatialMuteInstalled = true
-            core.setPropertyAsync("mute", value: "yes") { [weak self, weak core] result in
-                guard let self, let core, self.core === core,
-                      self.spatialOperation == operation else { return }
-                if case .success = result { finish() }
-                else { self.stopSpatialAudio(message: "Could not isolate spatial audio; using PCM.") }
-            }
+        // Reassert mute after each fresh preparation. The preceding attempt
+        // may have been interrupted while its asynchronous mute was in flight.
+        spatialMuteInstalled = true
+        core.setPropertyAsync("mute", value: "yes") { [weak self, weak core] result in
+            guard let self, let core, self.core === core,
+                  self.spatialOperation == operation, self.spatialPreparationID == preparationID,
+                  !self.spatialSeekRecovery.pending else { return }
+            if case .success = result { finish() }
+            else { self.stopSpatialAudio(message: "Could not isolate spatial audio; using PCM.") }
         }
     }
 
@@ -3943,7 +4005,8 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         spatialSession = nil
         spatialPhase = .off
         spatialTrackID = nil
-        spatialSeekPending = false
+        spatialSeekRecovery.reset()
+        spatialPreparationID += 1
         spatialHolding = false
         spatialResumeAfterHold = false
         if spatialMuteInstalled {
@@ -3963,28 +4026,21 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
     }
 
     private func refreshSpatialAudio() {
-        guard spatialPhase != .off, let core, let session = spatialSession else { return }
-        let preview = targetSeconds != nil || mainFramePreviewOrigin != nil ||
-            mainFramePreviewRestoreTarget != nil || committedSeekTarget != nil ||
-            lockedSeekDirection != 0 || isTouchScrubbing
-        if spatialMPVSeeking || preview {
-            if spatialHolding {
-                // Do not let an in-flight initial preparation overwrite a
-                // deliberate seek or resume action. User can enable again.
-                stopSpatialAudio(message: "Seek interrupted spatial preparation; using PCM.", resumeHeld: false)
-            } else {
-                session.suspend()
-                spatialSeekPending = true
+        guard spatialPhase != .off, let core else { return }
+        if spatialSeekOutstanding {
+            deferSpatialPreparationForSeek()
+            return
+        }
+        guard let session = spatialSession else { return }
+        if spatialSeekRecovery.pending {
+            if spatialSeekRecovery.canRestart(now: ProcessInfo.processInfo.systemUptime, seeking: false) {
+                prepareSpatialAtCurrentPosition()
             }
             return
         }
         if spatialHolding { return }
         if spatialCachePaused {
             session.suspend()
-            return
-        }
-        if spatialSeekPending {
-            prepareSpatialAtCurrentPosition()
             return
         }
         let position = NuvioSpatialAudioPolicy.presentationTime(video: core.timePos, delayMs: audioDelayMs)
@@ -4550,6 +4606,8 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         seekCommitTimer?.invalidate()
         seekCommitTimer = nil
         guard let seconds = targetSeconds, let seekCore = core else { return }
+        if resumeAfter && spatialHolding { spatialResumeAfterHold = true }
+        deferSpatialPreparationForSeek()
 
         currentSeconds = seconds
         committedSeekTarget = seconds
@@ -4627,6 +4685,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
 
     private func scheduleFrames() {
         guard let seconds = targetSeconds else { return }
+        deferSpatialPreparationForSeek()
         explicitChromeHidden = false
         previewIsVisible = true
         filmStrip.alpha = 1
@@ -5019,6 +5078,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         frozenVideo.isHidden = true
         frozenVideo.image = nil
         if resume {
+            if spatialHolding { spatialResumeAfterHold = true }
             core?.setProperty("pause", value: "no")
             playing = true
             showPanel()

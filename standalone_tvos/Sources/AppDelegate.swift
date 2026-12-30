@@ -88,6 +88,8 @@ struct NativeStreamLink {
     let artworkURL: URL?
     let seasonArtworkURL: URL?
     let resumeSeconds: Double
+    let resumePercent: Double?
+    let companionSession: UUID?
     let isHistoryLaunch: Bool
     let episodeIdentity: NuvioEpisodeIdentity?
 
@@ -129,7 +131,9 @@ struct NativeStreamLink {
         } else {
             seasonArtworkURL = nil
         }
-        resumeSeconds = max(0, Double(query.first(where: { $0.name == "resume" })?.value ?? "") ?? 0)
+        resumeSeconds = NuvioCompanionReceipt.seconds(queryValue("resume"))
+        resumePercent = NuvioCompanionReceipt.percent(queryValue("resumePercent"))
+        companionSession = NuvioCompanionReceipt.session(from: queryValue("callback"))
         isHistoryLaunch = query.contains { $0.name == "history" && $0.value == "1" }
         if let value = components.queryItems?.first(where: { $0.name == "sub" })?.value,
            let subtitleURL = URL(string: value),

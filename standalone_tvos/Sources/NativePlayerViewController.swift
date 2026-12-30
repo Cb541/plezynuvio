@@ -280,6 +280,28 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
     private var zoom: CGFloat = 1
     private let savedVerticalStretchKey = "Nuvio.VerticalStretchPercent"
     private var verticalStretch: CGFloat = 1
+    private let savedHorizontalStretchKey = "Nuvio.HorizontalStretchPercent"
+    private var horizontalStretch: CGFloat = 1
+    private var pendingResumePercent: Double?
+    private var clarity: NuvioClarity = .off
+    private var clarityGamma = ""
+    private var clarityMessage = ""
+    private var claritySourceSize: CGSize?
+    private var clarityAvailable: Bool {
+        guard let size = claritySourceSize else { return false }
+        return sourceColorMetadataReady && !colorFilterFailed &&
+            NuvioClarity.permits(gamma: clarityGamma, hdr: sourceIsHDR,
+                dolbyVision: requiresNativeDolbyVision,
+                width: Int(size.width), height: Int(size.height))
+    }
+    private var audioOutput = NuvioAudioOutput.system
+    private var audioAutoQuality = true
+    private var audioDelayMs = 0
+    private var dialogueBoost = false
+    private var reduceLoudSounds = false
+    private var audioSettingsBusy = false
+    private var audioSettingsMessage = ""
+    private var audioTrackChoices: [TrackChoice] = []
     // Start each new video in Dolby Vision when available; this menu control
     // only changes the current stream's requested HDMI output dynamic range.
     private var dolbyVisionOutputEnabled = true
@@ -424,6 +446,8 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
     private let picturePanel = UIView()
     private let zoomLabel = UILabel()
     private let stretchLabel = UILabel()
+    private let horizontalStretchLabel = UILabel()
+    private let clarityLabel = UILabel()
     private let saturationLabel = UILabel()
     private let contrastLabel = UILabel()
     private let brightnessLabel = UILabel()
@@ -546,7 +570,15 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
     /// negotiation has finished. The visible, focusable button gets seven
     /// seconds, not fifteen seconds of hidden/blocked startup time.
     private func offerResumeForSevenSeconds() {
-        guard link != nil, core != nil, offeredResumePosition >= 20 else { return }
+        guard link != nil, let core else { return }
+        if let percent = pendingResumePercent {
+            let duration = core.duration > 0 ? core.duration : totalSeconds
+            guard duration.isFinite, duration > 0 else { return }
+            pendingResumePercent = nil
+            offeredResumePosition = duration * percent / 100
+        }
+        guard offeredResumePosition >= 20 else { return }
+        if core.duration > 0 { offeredResumePosition = min(offeredResumePosition, core.duration) }
         resumeOfferTimeout?.cancel()
         resumeButton.isHidden = false
         updateActionFocus()
@@ -564,6 +596,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         resumeOfferTimeout = nil
         resumeButton.isHidden = true
         offeredResumePosition = 0
+        pendingResumePercent = nil
         // Keep the remote unfocused if the other action is still visible.
         updateActionFocus()
     }
@@ -678,9 +711,9 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
 
     private func saveHistorySnapshot(finishing: Bool = false) {
         guard let media = link, let playbackCore = core else { return }
-        let position = max(0, playbackCore.timePos)
-        let duration = max(0, playbackCore.duration)
-        guard position > 2, duration > 0 else { return }
+        let position = mainFramePreviewOrigin ?? mainFramePreviewRestoreTarget ?? playbackCore.timePos
+        let duration = playbackCore.duration > 0 ? playbackCore.duration : totalSeconds
+        guard position.isFinite, duration.isFinite, position > 2, duration > 0 else { return }
         // Persist ONE small display card outside the per-video seek cache.
         let still = thumbs.cachedImage(second: Int(min(120, max(12, position))))
             ?? thumbs.cachedImage(second: 12)
@@ -851,7 +884,10 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         link = media
         startIntroLookup(for: media, generation: generation)
         let remembered = NuvioPlaybackLibrary.shared.item(for: media)?.position ?? 0
-        offeredResumePosition = max(media.resumeSeconds, remembered)
+        pendingResumePercent = media.resumeSeconds > 0 ? nil : media.resumePercent
+        // A paired Nuvio timestamp is authoritative over an older local card.
+        offeredResumePosition = media.companionSession != nil && media.resumeSeconds > 0
+            ? media.resumeSeconds : max(media.resumeSeconds, remembered)
         NuvioPlaybackLibrary.shared.opened(media)
         // Do not display the offer while the hardware decoder or HDMI mode
         // is still starting. It becomes actionable only after playback starts.
@@ -864,7 +900,21 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         picturePanel.isHidden = true
         zoom = 1
         let savedStretchPercent = UserDefaults.standard.object(forKey: savedVerticalStretchKey) as? Int ?? 100
-        verticalStretch = CGFloat(max(75, min(170, savedStretchPercent))) / 100
+        verticalStretch = CGFloat(max(50, min(200, savedStretchPercent))) / 100
+        let savedHorizontal = UserDefaults.standard.object(forKey: savedHorizontalStretchKey) as? Int ?? 100
+        horizontalStretch = CGFloat(max(50, min(200, savedHorizontal))) / 100
+        clarity = .off
+        clarityGamma = ""
+        clarityMessage = ""
+        claritySourceSize = nil
+        audioOutput = NuvioAudioOutput(rawValue: UserDefaults.standard.integer(forKey: "Nuvio.AudioOutput")) ?? .system
+        audioAutoQuality = UserDefaults.standard.object(forKey: "Nuvio.AutoAudioQuality") as? Bool ?? true
+        audioDelayMs = 0
+        dialogueBoost = false
+        reduceLoudSounds = false
+        audioSettingsBusy = false
+        audioSettingsMessage = ""
+        audioTrackChoices = []
         dolbyVisionOutputEnabled = true
         pendingDolbyVisionOutputRestore = false
         // Restore previous adjustments without modifying media until
@@ -954,6 +1004,16 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         // English track after the media publishes its subtitle tracks.
         newCore.setProperty("sid", value: "no")
         core = newCore
+        if audioOutput != .system {
+            newCore.setPropertyAsync("audio-channels", value: audioOutput.mpvValue) { [weak self, weak newCore] result in
+                guard let self, let newCore, self.core === newCore else { return }
+                if case .failure = result {
+                    self.audioOutput = .system
+                    self.audioSettingsMessage = "Output not supported; using system auto"
+                    newCore.setProperty("audio-channels", value: NuvioAudioOutput.system.mpvValue)
+                }
+            }
+        }
         // Observe the AVFoundation renderer's *input* samples, not its
         // displayedPixelBuffer() output (nil on some tvOS hardware paths).
         // This takes an occasional already-decoded SDR/HDR/DV frame without
@@ -1224,7 +1284,13 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
             guard let self else { return }
             switch name {
             case "duration":
-                if let n = value as? NSNumber { self.totalSeconds = max(0, n.doubleValue) }
+                if let n = value as? NSNumber, n.doubleValue.isFinite {
+                    self.totalSeconds = max(0, n.doubleValue)
+                    if self.pendingResumePercent != nil && !self.waitingForFirstFrame &&
+                        !self.displayNegotiationPending && self.playing {
+                        self.offerResumeForSevenSeconds()
+                    }
+                }
             case "time-pos":
                 if self.targetSeconds == nil, self.committedSeekTarget == nil,
                    let n = value as? NSNumber {
@@ -1569,7 +1635,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         picturePanel.isUserInteractionEnabled = false
         view.addSubview(picturePanel)
         addGlassBackdrop(to: picturePanel, radius: 18)
-        for label in [zoomLabel, stretchLabel, saturationLabel, contrastLabel, brightnessLabel, hdrBoostLabel, vividLabel, dolbyVisionLabel] {
+        for label in [zoomLabel, stretchLabel, horizontalStretchLabel, saturationLabel, contrastLabel, brightnessLabel, hdrBoostLabel, vividLabel, dolbyVisionLabel, clarityLabel] {
             label.translatesAutoresizingMaskIntoConstraints = false
             label.font = .monospacedDigitSystemFont(ofSize: 23, weight: .semibold)
             label.textColor = .white
@@ -1680,33 +1746,39 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
                 greaterThanOrEqualTo: filmStrip.leadingAnchor, constant: 8),
             picturePanel.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 60),
             picturePanel.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -45),
-            picturePanel.widthAnchor.constraint(equalToConstant: 535),
+            picturePanel.widthAnchor.constraint(equalToConstant: 565),
             // The top row is now the Dolby Vision output toggle.
             dolbyVisionLabel.topAnchor.constraint(equalTo: picturePanel.topAnchor, constant: 23),
             dolbyVisionLabel.leadingAnchor.constraint(equalTo: picturePanel.leadingAnchor, constant: 22),
             dolbyVisionLabel.trailingAnchor.constraint(equalTo: picturePanel.trailingAnchor, constant: -22),
-            zoomLabel.topAnchor.constraint(equalTo: dolbyVisionLabel.bottomAnchor, constant: 15),
+            zoomLabel.topAnchor.constraint(equalTo: dolbyVisionLabel.bottomAnchor, constant: 10),
             zoomLabel.leadingAnchor.constraint(equalTo: dolbyVisionLabel.leadingAnchor),
             zoomLabel.trailingAnchor.constraint(equalTo: dolbyVisionLabel.trailingAnchor),
-            stretchLabel.topAnchor.constraint(equalTo: zoomLabel.bottomAnchor, constant: 15),
+            stretchLabel.topAnchor.constraint(equalTo: zoomLabel.bottomAnchor, constant: 10),
             stretchLabel.leadingAnchor.constraint(equalTo: zoomLabel.leadingAnchor),
             stretchLabel.trailingAnchor.constraint(equalTo: zoomLabel.trailingAnchor),
-            saturationLabel.topAnchor.constraint(equalTo: stretchLabel.bottomAnchor, constant: 15),
+            horizontalStretchLabel.topAnchor.constraint(equalTo: stretchLabel.bottomAnchor, constant: 10),
+            horizontalStretchLabel.leadingAnchor.constraint(equalTo: zoomLabel.leadingAnchor),
+            horizontalStretchLabel.trailingAnchor.constraint(equalTo: zoomLabel.trailingAnchor),
+            saturationLabel.topAnchor.constraint(equalTo: horizontalStretchLabel.bottomAnchor, constant: 10),
             saturationLabel.leadingAnchor.constraint(equalTo: zoomLabel.leadingAnchor),
             saturationLabel.trailingAnchor.constraint(equalTo: zoomLabel.trailingAnchor),
-            contrastLabel.topAnchor.constraint(equalTo: saturationLabel.bottomAnchor, constant: 15),
+            contrastLabel.topAnchor.constraint(equalTo: saturationLabel.bottomAnchor, constant: 10),
             contrastLabel.leadingAnchor.constraint(equalTo: zoomLabel.leadingAnchor),
             contrastLabel.trailingAnchor.constraint(equalTo: zoomLabel.trailingAnchor),
-            brightnessLabel.topAnchor.constraint(equalTo: contrastLabel.bottomAnchor, constant: 15),
+            brightnessLabel.topAnchor.constraint(equalTo: contrastLabel.bottomAnchor, constant: 10),
             brightnessLabel.leadingAnchor.constraint(equalTo: zoomLabel.leadingAnchor),
             brightnessLabel.trailingAnchor.constraint(equalTo: zoomLabel.trailingAnchor),
-            hdrBoostLabel.topAnchor.constraint(equalTo: brightnessLabel.bottomAnchor, constant: 15),
+            hdrBoostLabel.topAnchor.constraint(equalTo: brightnessLabel.bottomAnchor, constant: 10),
             hdrBoostLabel.leadingAnchor.constraint(equalTo: zoomLabel.leadingAnchor),
             hdrBoostLabel.trailingAnchor.constraint(equalTo: zoomLabel.trailingAnchor),
-            vividLabel.topAnchor.constraint(equalTo: hdrBoostLabel.bottomAnchor, constant: 15),
+            vividLabel.topAnchor.constraint(equalTo: hdrBoostLabel.bottomAnchor, constant: 10),
             vividLabel.leadingAnchor.constraint(equalTo: zoomLabel.leadingAnchor),
             vividLabel.trailingAnchor.constraint(equalTo: zoomLabel.trailingAnchor),
-            colorStatusLabel.topAnchor.constraint(equalTo: vividLabel.bottomAnchor, constant: 15),
+            clarityLabel.topAnchor.constraint(equalTo: vividLabel.bottomAnchor, constant: 10),
+            clarityLabel.leadingAnchor.constraint(equalTo: zoomLabel.leadingAnchor),
+            clarityLabel.trailingAnchor.constraint(equalTo: zoomLabel.trailingAnchor),
+            colorStatusLabel.topAnchor.constraint(equalTo: clarityLabel.bottomAnchor, constant: 10),
             colorStatusLabel.leadingAnchor.constraint(equalTo: zoomLabel.leadingAnchor),
             colorStatusLabel.trailingAnchor.constraint(equalTo: zoomLabel.trailingAnchor),
             colorStatusLabel.bottomAnchor.constraint(equalTo: picturePanel.bottomAnchor, constant: -20),
@@ -1764,39 +1836,52 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
     }
 
     private func updatePictureLabels() {
-        zoomLabel.text = "\(selectedPictureControl == 1 ? "▶ " : "   ")Zoom: \(Int(zoom * 100))%"
+        zoomLabel.text = "\(selectedPictureControl == 1 ? "▶ " : "   ")Zoom: \(Int((zoom * 100).rounded()))%"
         stretchLabel.text = "\(selectedPictureControl == 2 ? "▶ " : "   ")Vertical stretch: \(Int((verticalStretch * 100).rounded()))%"
-        saturationLabel.text = "\(selectedPictureControl == 3 ? "▶ " : "   ")Saturation: \(Int((colorSaturation * 100).rounded()))%"
-        contrastLabel.text = "\(selectedPictureControl == 4 ? "▶ " : "   ")Contrast: \(Int((colorContrast * 100).rounded()))%"
-        brightnessLabel.text = "\(selectedPictureControl == 5 ? "▶ " : "   ")Brightness: \(Int((colorBrightness * 100).rounded()))%"
+        horizontalStretchLabel.text = "\(selectedPictureControl == 3 ? "▶ " : "   ")Horizontal stretch: \(Int((horizontalStretch * 100).rounded()))%"
+        clarityLabel.text = "\(selectedPictureControl == 9 ? "▶ " : "   ")SDR clarity: \(clarityAvailable ? clarity.title : "Unavailable")"
+        saturationLabel.text = "\(selectedPictureControl == 4 ? "▶ " : "   ")Saturation: \(Int((colorSaturation * 100).rounded()))%"
+        contrastLabel.text = "\(selectedPictureControl == 5 ? "▶ " : "   ")Contrast: \(Int((colorContrast * 100).rounded()))%"
+        brightnessLabel.text = "\(selectedPictureControl == 6 ? "▶ " : "   ")Brightness: \(Int((colorBrightness * 100).rounded()))%"
         hdrBoostLabel.text = pictureFiltersBlockedByDolbyVision
             ? "   HDR boost: unavailable (DV protected)"
-            : "\(selectedPictureControl == 6 ? "▶ " : "   ")HDR boost (test): \(experimentalHDRColorBoost ? "ON" : "OFF")"
-        vividLabel.text = "\(selectedPictureControl == 7 ? "▶ " : "   ")Vivid: \(vividEnabled ? "ON" : "OFF")"
+            : "\(selectedPictureControl == 7 ? "▶ " : "   ")HDR boost (test): \(experimentalHDRColorBoost ? "ON" : "OFF")"
+        vividLabel.text = "\(selectedPictureControl == 8 ? "▶ " : "   ")Vivid: \(vividEnabled ? "ON" : "OFF")"
         dolbyVisionLabel.text = "\(selectedPictureControl == 0 ? "▶ " : "   ")Dolby Vision: \(requiresNativeDolbyVision ? (dolbyVisionOutputEnabled ? "ON" : "OFF") : "N/A")"
         zoomLabel.textColor = selectedPictureControl == 1 ? .white : .lightGray
         stretchLabel.textColor = selectedPictureControl == 2 ? .white : .lightGray
+        horizontalStretchLabel.textColor = selectedPictureControl == 3 ? .white : .lightGray
+        clarityLabel.textColor = clarityAvailable ? (selectedPictureControl == 9 ? .white : .lightGray) : .gray
         let available = sourceColorMetadataReady && !pictureFiltersBlockedByDolbyVision
             && (!sourceIsHDR || experimentalHDRColorBoost)
             && !colorFilterFailed
         saturationLabel.textColor = available
-            ? (selectedPictureControl == 3 ? .white : .lightGray)
-            : .gray
-        contrastLabel.textColor = available
             ? (selectedPictureControl == 4 ? .white : .lightGray)
             : .gray
-        brightnessLabel.textColor = available
+        contrastLabel.textColor = available
             ? (selectedPictureControl == 5 ? .white : .lightGray)
+            : .gray
+        brightnessLabel.textColor = available
+            ? (selectedPictureControl == 6 ? .white : .lightGray)
             : .gray
         hdrBoostLabel.textColor = sourceColorMetadataReady && sourceIsHDR
             && !pictureFiltersBlockedByDolbyVision
-            ? (selectedPictureControl == 6 ? .white : .lightGray) : .gray
+            ? (selectedPictureControl == 7 ? .white : .lightGray) : .gray
         vividLabel.textColor = available
-            ? (selectedPictureControl == 7 ? .white : .lightGray)
+            ? (selectedPictureControl == 8 ? .white : .lightGray)
             : .gray
         dolbyVisionLabel.textColor = requiresNativeDolbyVision
             ? (selectedPictureControl == 0 ? .white : .lightGray) : .gray
-        if pendingDolbyVisionOutputRestore {
+        if selectedPictureControl == 9 && !clarityMessage.isEmpty {
+            colorStatusLabel.text = clarityMessage
+        } else if selectedPictureControl == 9 && !clarityAvailable {
+            colorStatusLabel.text = "Clarity requires confirmed SDR (up to 4K).\nHDR and Dolby Vision remain untouched."
+        } else if selectedPictureControl == 9 && clarity != .off && !colorFilterInFlight && !colorFilterFailed {
+            let large = (claritySourceSize?.width ?? 0) > 1920 || (claritySourceSize?.height ?? 0) > 1080
+            colorStatusLabel.text = large
+                ? "Experimental SDR cleanup • native resolution\n4K uses lighter filters; no extra upscale."
+                : "Experimental SDR cleanup • not AI\nUpscale targets up to 1440p; Select turns off."
+        } else if pendingDolbyVisionOutputRestore {
             colorStatusLabel.text = "Restoring native Dolby Vision…\nRemoving color filters before switching output."
         } else if requiresNativeDolbyVision && dolbyVisionOutputEnabled {
             colorStatusLabel.text = "Dolby Vision output ON • native playback.\nLeft disables DV output; Select toggles."
@@ -1828,37 +1913,39 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         guard let layer = core?.sampleBufferDisplayLayer else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        layer.transform = CATransform3DMakeScale(zoom, zoom * verticalStretch, 1)
+        layer.transform = CATransform3DMakeScale(zoom * horizontalStretch, zoom * verticalStretch, 1)
         CATransaction.commit()
     }
 
     private func changePictureValue(_ direction: Int, stretchStepPercent: Int = 5) {
         switch selectedPictureControl {
         case 1:
-            zoom = max(1, min(2.5, zoom + CGFloat(direction) * 0.05))
+            zoom = CGFloat(NuvioGeometry.adjusted(Double(zoom), direction: direction, step: stretchStepPercent, limits: 100...250))
             applyPictureTransform()
         case 2:
             // Clicks keep 5% steps; touchpad swipes adjust by exactly 1%.
-            let currentPercent = Int((verticalStretch * 100).rounded())
-            let nextPercent = max(75, min(170, currentPercent + direction * stretchStepPercent))
-            verticalStretch = CGFloat(nextPercent) / 100
-            UserDefaults.standard.set(nextPercent, forKey: savedVerticalStretchKey)
+            verticalStretch = CGFloat(NuvioGeometry.adjusted(Double(verticalStretch), direction: direction, step: stretchStepPercent, limits: 50...200))
+            UserDefaults.standard.set(Int((verticalStretch * 100).rounded()), forKey: savedVerticalStretchKey)
             applyPictureTransform()
-        case 3 where sourceColorMetadataReady && !pictureFiltersBlockedByDolbyVision
+        case 3:
+            horizontalStretch = CGFloat(NuvioGeometry.adjusted(Double(horizontalStretch), direction: direction, step: stretchStepPercent, limits: 50...200))
+            UserDefaults.standard.set(Int((horizontalStretch * 100).rounded()), forKey: savedHorizontalStretchKey)
+            applyPictureTransform()
+        case 4 where sourceColorMetadataReady && !pictureFiltersBlockedByDolbyVision
             && (!sourceIsHDR || experimentalHDRColorBoost) && !colorFilterFailed:
             colorSaturation = min(1.50, max(0.60,
                 (colorSaturation * 100 + Double(direction) * 5).rounded() / 100))
             UserDefaults.standard.set(colorSaturation, forKey: "Nuvio.ColorSaturation")
             colorEffectRequestedForVideo = true
             scheduleColorFilterUpdate()
-        case 4 where sourceColorMetadataReady && !pictureFiltersBlockedByDolbyVision
+        case 5 where sourceColorMetadataReady && !pictureFiltersBlockedByDolbyVision
             && (!sourceIsHDR || experimentalHDRColorBoost) && !colorFilterFailed:
             colorContrast = min(1.40, max(0.70,
                 (colorContrast * 100 + Double(direction) * 5).rounded() / 100))
             UserDefaults.standard.set(colorContrast, forKey: "Nuvio.ColorContrast")
             colorEffectRequestedForVideo = true
             scheduleColorFilterUpdate()
-        case 5 where sourceColorMetadataReady && !pictureFiltersBlockedByDolbyVision
+        case 6 where sourceColorMetadataReady && !pictureFiltersBlockedByDolbyVision
             && (!sourceIsHDR || experimentalHDRColorBoost) && !colorFilterFailed:
             // Fade the luma boost above the encoded-black threshold so the
             // movie brightens without lifting OLED-black letterbox bars.
@@ -1867,7 +1954,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
             UserDefaults.standard.set(colorBrightness, forKey: "Nuvio.ColorBrightness")
             colorEffectRequestedForVideo = true
             scheduleColorFilterUpdate()
-        case 6 where sourceColorMetadataReady && sourceIsHDR && !pictureFiltersBlockedByDolbyVision:
+        case 7 where sourceColorMetadataReady && sourceIsHDR && !pictureFiltersBlockedByDolbyVision:
             // Remains an explicit opt-in for HDR sources. DV output stays
             // protected; HDR fallback on compatible profile 7/8 is experimental
             // because software copy/filter may still affect performance.
@@ -1889,11 +1976,18 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
                 colorFilterFailed = false
             }
             scheduleColorFilterUpdate()
-        case 7 where sourceColorMetadataReady && !pictureFiltersBlockedByDolbyVision
+        case 8 where sourceColorMetadataReady && !pictureFiltersBlockedByDolbyVision
             && (!sourceIsHDR || experimentalHDRColorBoost) && !colorFilterFailed:
             // Right enables, left disables. Save across future playback.
             vividEnabled = direction > 0
             NuvioVividPreferences.setEnabled(vividEnabled)
+            scheduleColorFilterUpdate()
+        case 9 where clarityAvailable:
+            let large = (claritySourceSize?.width ?? 0) > 1920 || (claritySourceSize?.height ?? 0) > 1080
+            let ceiling = large ? NuvioClarity.detail.rawValue : NuvioClarity.upscale.rawValue
+            let next = max(0, min(ceiling, clarity.rawValue + direction))
+            clarityMessage = ""
+            clarity = NuvioClarity(rawValue: next) ?? .off
             scheduleColorFilterUpdate()
         case 0 where requiresNativeDolbyVision:
             setDolbyVisionOutputEnabled(direction > 0)
@@ -1955,7 +2049,11 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
     private func resetPicture() {
         zoom = 1
         verticalStretch = 1
+        horizontalStretch = 1
+        clarity = .off
+        clarityMessage = ""
         UserDefaults.standard.set(100, forKey: savedVerticalStretchKey)
+        UserDefaults.standard.set(100, forKey: savedHorizontalStretchKey)
         colorSaturation = 1.0
         colorContrast = 1.0
         colorBrightness = 1.0
@@ -1987,6 +2085,9 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
                   self.playbackGeneration == generation,
                   self.core === playbackCore else { return }
             let gamma = (try? result.get())?.lowercased() ?? ""
+            let previousGamma = self.clarityGamma
+            self.clarityGamma = gamma
+            if self.claritySourceSize == nil { self.claritySourceSize = playbackCore.videoSize }
             // The VideoToolbox/AVDisplayManager path preserves source HDR
             // metadata. Do not insert SDR lavfi processing into DV/PQ/HLG.
             let dv = playbackCore.doviProfile > 0
@@ -2009,7 +2110,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
             if self.sourceColorMetadataReady
                 && self.sourceIsHDR == hdr
                 && self.sourceIsDolbyVision == dv {
-                if dv && self.pictureFiltersBlockedByDolbyVision {
+                if (dv && self.pictureFiltersBlockedByDolbyVision) || (previousGamma != gamma && self.clarity != .off) {
                     self.scheduleColorFilterUpdate()
                 }
                 return
@@ -2048,10 +2149,17 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         let nonneutral = abs(colorSaturation - 1.0) > 0.001
             || abs(colorContrast - 1.0) > 0.001
             || abs(colorBrightness - 1.0) > 0.001
-        let enabled = (vividEnabled || (nonneutral && colorEffectRequestedForVideo))
+        let colorEnabled = (vividEnabled || (nonneutral && colorEffectRequestedForVideo))
             && !pictureFiltersBlockedByDolbyVision
             && (!sourceIsHDR || experimentalHDRColorBoost)
             && !colorFilterFailed
+        let clarityFilters: [String]
+        if clarityAvailable, let size = claritySourceSize {
+            clarityFilters = clarity.filters(width: Int(size.width), height: Int(size.height))
+        } else {
+            clarityFilters = []
+        }
+        let enabled = colorEnabled || !clarityFilters.isEmpty
 
         // Never stack two filter graphs. Changes and disable requests remove
         // the existing graph before any other decoder configuration.
@@ -2134,9 +2242,21 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         // a rectangle overlay that could crop content or clash with zoom.
         // Native display bars are already pure black. Native DV output is
         // protected; compatible DV-to-HDR fallbacks require explicit HDR opt-in.
-        let spec = NuvioBlackBarProtection.videoFilter(
+        let colorSpec = NuvioBlackBarProtection.videoFilter(
             contrast: colorContrast, brightness: colorBrightness,
             saturation: colorSaturation, vivid: vividEnabled)
+        let spec: String
+        if clarityFilters.isEmpty {
+            spec = colorSpec
+        } else {
+            // Keep one named graph and the original LUT; apply cleanup first.
+            let prefix = "@nuvio-color:lavfi=["
+            var chain = clarityFilters
+            if colorEnabled {
+                chain.append(String(colorSpec.dropFirst(prefix.count).dropLast()))
+            }
+            spec = prefix + chain.joined(separator: ",") + "]"
+        }
         colorFilterInFlight = true
         colorFilterVerified = false
         updatePictureLabels()
@@ -2147,9 +2267,16 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
             self.colorFilterInFlight = false
             if case .failure(let error) = result {
                 self.colorFilterActive = false
-                self.colorFilterFailed = true
-                self.experimentalHDRColorBoost = false
-                NSLog("[NuvioColor] FFmpeg lutyuv filter rejected: %@",
+                if !clarityFilters.isEmpty {
+                    // A pinned FFmpeg build might omit a filter. Restore
+                    // previous Vivid/color behavior instead of losing playback.
+                    self.clarity = .off
+                    self.clarityMessage = "Clarity filter unavailable; previous picture restored."
+                } else {
+                    self.colorFilterFailed = true
+                    self.experimentalHDRColorBoost = false
+                }
+                NSLog("[NuvioColor] FFmpeg video filter rejected: %@",
                       error.localizedDescription)
                 self.scheduleColorFilterUpdate()
             } else {
@@ -2174,7 +2301,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
                               self.core === playbackCore,
                               self.playbackGeneration == generation,
                               self.colorFilterActive,
-                              (self.colorEffectRequestedForVideo || self.vividEnabled) else { return }
+                              (self.colorEffectRequestedForVideo || self.vividEnabled || self.clarity != .off) else { return }
                         playbackCore.getPropertyAsync("hwdec-current") {
                             [weak self, weak playbackCore] decoderResult in
                             guard let self, let playbackCore,
@@ -2252,6 +2379,9 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
             let direction = key == .rightArrow ? 1 : -1
             if toolPanel == .picture {
                 changePictureValue(direction)
+            } else if toolPanel == .audio, trackChoices.indices.contains(choiceIndex),
+                      trackChoices[choiceIndex].id.hasPrefix("setting-") {
+                changeAudioSetting(trackChoices[choiceIndex].id, direction: direction)
             } else if toolPanel == .none {
                 if targetSeconds != nil || previewIsVisible || lockedSeekDirection != 0 {
                     // Preview takes priority over toolbar focus. A short click
@@ -2288,7 +2418,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
             }
         case .downArrow:
             if toolPanel == .picture {
-                selectedPictureControl = (selectedPictureControl + 1) % 8
+                selectedPictureControl = (selectedPictureControl + 1) % 10
                 updatePictureLabels()
                 showPanel()
             } else if toolPanel == .audio || toolPanel == .subtitles {
@@ -2302,8 +2432,14 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
             }
         case .select:
             if toolPanel == .picture {
-                if selectedPictureControl == 7 {
+                if selectedPictureControl == 8 {
                     toggleVivid()
+                } else if selectedPictureControl == 9 {
+                    clarity = .off
+                    clarityMessage = ""
+                    scheduleColorFilterUpdate()
+                    updatePictureLabels()
+                    showPanel()
                 } else if selectedPictureControl == 0 {
                     toggleDolbyVisionOutput()
                 } else {
@@ -2550,9 +2686,9 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
     }
 
     func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-        // In Picture settings, only Vertical Stretch responds to swipes.
+        // Geometry rows use precise 1% swipes; other controls remain click-only.
         if toolPanel == .picture {
-            return selectedPictureControl == 2 && gestureRecognizer is UISwipeGestureRecognizer
+            return (1...3).contains(selectedPictureControl) && gestureRecognizer is UISwipeGestureRecognizer
         }
         guard core != nil, toolPanel == .none, !toolbarFocused,
               !waitingForFirstFrame, !displayNegotiationPending,
@@ -2570,7 +2706,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         guard recognizer.state == .ended else { return }
         let direction = recognizer.direction == .right ? 1 : -1
         if toolPanel == .picture {
-            guard selectedPictureControl == 2 else { return }
+            guard (1...3).contains(selectedPictureControl) else { return }
             changePictureValue(direction, stretchStepPercent: 1)
             return
         }
@@ -2833,6 +2969,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
     }
 
     private func closeToolPanel() {
+        trackRefreshID += 1
         toolPanel = .none
         picturePanel.isHidden = true
         trackPanel.isHidden = true
@@ -2852,7 +2989,8 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
             loadMediaInfo(request: request)
         } else {
             toolPanel = toolbarIndex == 0 ? .audio : .subtitles
-            trackChoices = []
+            audioTrackChoices = []
+            trackChoices = toolPanel == .audio ? audioSettingsRows() : []
             choiceIndex = 0
             renderTrackPanel()
             loadTracks(request: request)
@@ -2872,7 +3010,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
                 trackLabels[i].textColor = .white.withAlphaComponent(0.86)
             }
         } else {
-            trackTitle.text = toolPanel == .audio ? "AUDIO TRACKS" : "SUBTITLES"
+            trackTitle.text = toolPanel == .audio ? "AUDIO • LEFT / RIGHT TO ADJUST" : "SUBTITLES"
             if trackChoices.isEmpty {
                 trackLabels[0].text = "No tracks found (or still loading)…"
                 for i in 1..<trackLabels.count { trackLabels[i].text = "" }
@@ -2895,6 +3033,14 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
     private func chooseSelectedTrack() {
         guard let core, trackChoices.indices.contains(choiceIndex) else { return }
         let choice = trackChoices[choiceIndex]
+        if toolPanel == .audio && choice.id.hasPrefix("setting-") {
+            if choice.id == "setting-delay" {
+                setAudioDelay(0)
+            } else if choice.id != "setting-message" {
+                changeAudioSetting(choice.id, direction: 1)
+            }
+            return
+        }
         if toolPanel == .subtitles && choice.id == "permanent-subtitle-toggle" {
             let disable = !permanentlyDisableSubtitles
             UserDefaults.standard.set(disable, forKey: persistentSubtitlesKey)
@@ -2919,22 +3065,115 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         closeToolPanel()
     }
 
+    private func audioSettingsRows() -> [TrackChoice] {
+        var rows: [TrackChoice] = [
+            TrackChoice(id: "setting-output", caption: "Output: " + audioOutput.title, selected: false),
+            TrackChoice(id: "setting-quality", caption: "Auto best English audio: " + (audioAutoQuality ? "On" : "Off"), selected: false),
+            TrackChoice(id: "setting-delay", caption: "Audio delay: \(audioDelayMs) ms (Select resets)", selected: false),
+            TrackChoice(id: "setting-dialogue", caption: "Dialogue presence: " + (dialogueBoost ? "On" : "Off"), selected: false),
+            TrackChoice(id: "setting-quiet", caption: "Reduce loud sounds: " + (reduceLoudSounds ? "On" : "Off"), selected: false),
+            TrackChoice(id: "setting-message", caption: audioSettingsBusy ? "Applying audio settings…" :
+                (audioSettingsMessage.isEmpty ? "Optional effects process PCM; Atmos not verified" : audioSettingsMessage), selected: false)
+        ]
+        rows.append(contentsOf: audioTrackChoices)
+        return rows
+    }
+
+    private func refreshAudioSettingsRows() {
+        guard toolPanel == .audio else { return }
+        trackChoices = audioSettingsRows()
+        choiceIndex = min(choiceIndex, max(0, trackChoices.count - 1))
+        renderTrackPanel()
+    }
+
+    private func setAudioDelay(_ milliseconds: Int) {
+        guard let core, !audioSettingsBusy else { return }
+        let previous = audioDelayMs
+        let next = max(-1000, min(1000, milliseconds))
+        audioSettingsBusy = true
+        audioDelayMs = next
+        audioSettingsMessage = ""
+        refreshAudioSettingsRows()
+        core.setPropertyAsync("audio-delay", value: String(Double(next) / 1000)) { [weak self, weak core] result in
+            guard let self, let core, self.core === core else { return }
+            self.audioSettingsBusy = false
+            if case .failure = result {
+                self.audioDelayMs = previous
+                self.audioSettingsMessage = "Audio delay not supported"
+            }
+            self.refreshAudioSettingsRows()
+        }
+    }
+
+    private func changeAudioSetting(_ id: String, direction: Int) {
+        guard let core, !audioSettingsBusy else { return }
+        audioSettingsMessage = ""
+        switch id {
+        case "setting-output":
+            let previous = audioOutput
+            let count = NuvioAudioOutput.allCases.count
+            let next = NuvioAudioOutput(rawValue: (previous.rawValue + direction + count) % count) ?? .system
+            audioOutput = next
+            audioSettingsBusy = true
+            refreshAudioSettingsRows()
+            core.setPropertyAsync("audio-channels", value: next.mpvValue) { [weak self, weak core] result in
+                guard let self, let core, self.core === core else { return }
+                self.audioSettingsBusy = false
+                if case .success = result {
+                    UserDefaults.standard.set(next.rawValue, forKey: "Nuvio.AudioOutput")
+                } else {
+                    self.audioOutput = previous
+                    self.audioSettingsMessage = "Output rejected; previous layout retained"
+                    core.setProperty("audio-channels", value: previous.mpvValue)
+                }
+                self.refreshAudioSettingsRows()
+            }
+        case "setting-quality":
+            audioAutoQuality = direction > 0 ? !audioAutoQuality : false
+            UserDefaults.standard.set(audioAutoQuality, forKey: "Nuvio.AutoAudioQuality")
+            // Do not override a manual track selection mid-movie. Applies
+            // from the next stream (and if startup selection is still pending).
+            refreshAudioSettingsRows()
+        case "setting-delay":
+            setAudioDelay(audioDelayMs + direction * 25)
+        case "setting-dialogue", "setting-quiet":
+            let oldDialogue = dialogueBoost
+            let oldQuiet = reduceLoudSounds
+            if id == "setting-dialogue" { dialogueBoost.toggle() } else { reduceLoudSounds.toggle() }
+            audioSettingsBusy = true
+            let filter = NuvioAudioQuality.filter(dialogue: dialogueBoost, quiet: reduceLoudSounds)
+            refreshAudioSettingsRows()
+            core.setPropertyAsync("af", value: filter) { [weak self, weak core] result in
+                guard let self, let core, self.core === core else { return }
+                self.audioSettingsBusy = false
+                if case .failure = result {
+                    self.dialogueBoost = oldDialogue
+                    self.reduceLoudSounds = oldQuiet
+                    self.audioSettingsMessage = "Effect unavailable; previous audio restored"
+                    core.setProperty("af", value: NuvioAudioQuality.filter(dialogue: oldDialogue, quiet: oldQuiet))
+                }
+                self.refreshAudioSettingsRows()
+            }
+        default: break
+        }
+    }
+
     // Select only once per opened file, after the HDMI startup gate finishes.
     // Keep manual selection authoritative; don't override a later user choice.
     private func schedulePreferredEnglishAudioSelection() {
-        guard !hasSelectedPreferredAudio, let audioCore = core else { return }
+        guard audioAutoQuality, !hasSelectedPreferredAudio, let audioCore = core else { return }
         let generation = playbackGeneration
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self, weak audioCore] in
             guard let self, let audioCore, self.core === audioCore,
                   self.playbackGeneration == generation,
-                  !self.hasSelectedPreferredAudio else { return }
+                  self.audioAutoQuality, !self.hasSelectedPreferredAudio else { return }
             audioCore.getPropertyAsync("track-list/count") { [weak self, weak audioCore] result in
                 guard let self, let audioCore, self.core === audioCore,
                       self.playbackGeneration == generation,
-                      !self.hasSelectedPreferredAudio else { return }
+                      self.audioAutoQuality, !self.hasSelectedPreferredAudio else { return }
                 let count = min(96, max(0, Int((try? result.get()) ?? "") ?? 0))
                 guard count > 0 else { return }
-                let keys = ["type", "id", "lang", "title", "codec", "audio-channels"]
+                let keys = ["type", "id", "lang", "title", "codec", "audio-channels", "demux-channel-count", "demux-channels", "demux-bitrate"]
                 var tracks = Array(repeating: [String: String](), count: count)
                 let group = DispatchGroup()
                 for index in 0..<count {
@@ -2951,39 +3190,12 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
                 group.notify(queue: .main) { [weak self, weak audioCore] in
                     guard let self, let audioCore, self.core === audioCore,
                           self.playbackGeneration == generation,
-                          !self.hasSelectedPreferredAudio else { return }
-                    var bestID: String?
-                    var bestScore = Int.min
-                    for track in tracks where track["type"] == "audio" {
-                        guard let id = track["id"], !id.isEmpty else { continue }
-                        let language = (track["lang"] ?? "").trimmingCharacters(
-                            in: .whitespacesAndNewlines).lowercased()
-                        let title = (track["title"] ?? "").lowercased()
-                        let english = language == "en" || language == "eng" ||
-                            language == "english" || language.hasPrefix("en-") ||
-                            language.hasPrefix("en_") || title.contains("english")
-                        guard english else { continue }
-                        let codec = (track["codec"] ?? "").lowercased()
-                        let channelText = ((track["audio-channels"] ?? "") + " " + title).lowercased()
-                        let surround51 = channelText.contains("5.1") ||
-                            channelText.contains("6 channels") ||
-                            channelText.contains("6ch") ||
-                            channelText.contains("5.1(side)")
-                        let trueHD = codec.contains("truehd") || title.contains("truehd") ||
-                            title.contains("true hd")
-                        let commentary = title.contains("commentary") ||
-                            title.contains("audio description") ||
-                            title.contains("descriptive") || title.contains("director")
-                        // English 5.1 > English TrueHD > remaining English.
-                        // Among 5.1 tracks prefer lossless TrueHD; avoid commentary.
-                        let score = (surround51 ? 300 : (trueHD ? 200 : 100)) +
-                            (surround51 && trueHD ? 20 : 0) -
-                            (commentary ? 500 : 0)
-                        if score > bestScore {
-                            bestScore = score
-                            bestID = id
-                        }
-                    }
+                          self.audioAutoQuality, !self.hasSelectedPreferredAudio else { return }
+                    let bestID = tracks.compactMap { track -> (id: String, score: Int)? in
+                        guard let score = NuvioAudioQuality.preferredEnglishScore(track),
+                              let id = track["id"] else { return nil }
+                        return (id, score)
+                    }.max(by: { $0.score < $1.score })?.id
                     self.hasSelectedPreferredAudio = true
                     // With no English audio, preserve the source's existing default.
                     if let bestID {
@@ -3012,12 +3224,13 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
             guard let self, let core, self.core === core, self.trackRefreshID == request else { return }
             let count = min(96, max(0, Int((try? result.get()) ?? "") ?? 0))
             guard count > 0 else {
+                guard self.toolPanel == (wanted == .audio ? .audio : .subtitles) else { return }
                 self.trackChoices = wanted == .sub
-                    ? self.subtitleMenuPrefix(selectedOff: true) : []
+                    ? self.subtitleMenuPrefix(selectedOff: true) : self.audioSettingsRows()
                 self.renderTrackPanel()
                 return
             }
-            let keys = ["type", "id", "lang", "title", "codec", "selected", "audio-channels", "forced"]
+            let keys = ["type", "id", "lang", "title", "codec", "selected", "audio-channels", "demux-channel-count", "demux-channels", "forced"]
             var values = Array(repeating: [String: String](), count: count)
             let group = DispatchGroup()
             for index in 0..<count {
@@ -3050,15 +3263,22 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
                     let forced = ["yes", "true", "1"].contains((value["forced"] ?? "").lowercased())
                     let forcedText = forced && !title.lowercased().contains("forced") ? "Forced" : ""
                     let codec = (value["codec"] ?? "").uppercased()
-                    let channels = value["audio-channels"] ?? ""
+                    let count = value["demux-channel-count"] ?? value["audio-channels"] ?? ""
+                    let channels = value["demux-channels"] ?? (count.isEmpty ? "" : count + " ch")
                     let details = [lang, title, forcedText, codec, channels].filter { !$0.isEmpty }
                         .joined(separator: " · ")
                     choices.append(TrackChoice(id: id, caption: "\(ordinal). \(details)",
                                                selected: value["selected"] == "yes"))
                 }
-                self.trackChoices = choices
-                self.choiceIndex = max(0, choices.firstIndex(where: { $0.selected }) ?? 0)
-                self.renderTrackPanel()
+                guard self.toolPanel == (wanted == .audio ? .audio : .subtitles) else { return }
+                if wanted == .audio {
+                    self.audioTrackChoices = choices
+                    self.refreshAudioSettingsRows()
+                } else {
+                    self.trackChoices = choices
+                    self.choiceIndex = max(0, choices.firstIndex(where: { $0.selected }) ?? 0)
+                    self.renderTrackPanel()
+                }
             }
         }
     }
@@ -3072,6 +3292,9 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
             ("Height", "video-params/h"),
             ("Frame rate", "container-fps"),
             ("Audio codec", "audio-codec-name"),
+            ("Audio in", "audio-params/channels"),
+            ("Audio out", "audio-out-params/channels"),
+            ("Audio rate", "audio-out-params/samplerate"),
             ("Dolby Vision", "current-tracks/video/dolby-vision-profile"),
             ("HDR transfer", "video-params/gamma"),
             ("HDR primaries", "video-params/primaries"),
@@ -3149,13 +3372,13 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
                 bitrate = "Unknown"
             }
             self.infoRows = [
-                "Video   " + (values["Video codec"] ?? "Unknown"),
+                "Video   " + (values["Video codec"] ?? "Unknown") + " · " + (values["Video format"] ?? "Unknown"),
                 "Size    " + width + " × " + height,
                 "Rate    " + fps,
                 "DV      " + dv,
                 "HDR     " + hdr,
-                "Format  " + (values["Video format"] ?? "Unknown"),
-                "Audio   " + (values["Audio codec"] ?? "Unknown"),
+                "Audio   " + (values["Audio codec"] ?? "Unknown") + " · " + (values["Audio in"] ?? "?"),
+                "PCM out  " + (values["Audio out"] ?? "?") + " · " + (values["Audio rate"] ?? "?") + " Hz",
                 "Bitrate " + bitrate
             ]
             self.renderTrackPanel()
@@ -3706,6 +3929,19 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
     private func leavePlayback(naturalEnd: Bool = false) {
         resumeOfferTimeout?.cancel()
         resumeOfferTimeout = nil
+        // Take the receipt before clearing the decoder or preview state.
+        // Thumbnail scrubs temporarily seek the decoder; never report the
+        // uncommitted preview cursor as watched progress.
+        let receipt: URL?
+        if let session = link?.companionSession, let core {
+            let position = mainFramePreviewOrigin ?? mainFramePreviewRestoreTarget ?? core.timePos
+            let duration = core.duration > 0 ? core.duration : totalSeconds
+            receipt = (position > 2 || naturalEnd)
+                ? NuvioCompanionReceipt.receipt(session: session, position: position,
+                    duration: duration, finished: naturalEnd) : nil
+        } else {
+            receipt = nil
+        }
         saveHistorySnapshot(finishing: naturalEnd)
         stopPreviewArrowHold()
         NuvioFrameTapStop()
@@ -3776,6 +4012,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         seekPreviewSpinner.stopAnimating()
         showPanel()
         offeredResumePosition = 0
+        pendingResumePercent = nil
         resumeButton.isHidden = true
         clearIntroLookup()
         idleLabel.isHidden = true
@@ -3788,6 +4025,13 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         view.bringSubviewToFront(historyHome)
         setNeedsFocusUpdate()
         updateFocusIfNeeded()
+        // A normal exit/EOF returns the one-shot progress receipt to Nuvio.
+        // No app switch on Home, backgrounding, or a new incoming stream.
+        if let receipt {
+            UIApplication.shared.open(receipt, options: [:]) { success in
+                if !success { NSLog("[NuvioCompanion] Return unavailable; local history retained") }
+            }
+        }
     }
 
     private func showPanel() {

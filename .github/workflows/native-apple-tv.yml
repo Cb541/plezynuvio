@@ -68,6 +68,9 @@ jobs:
             standalone_tvos/Sources/NuvioSpeakerTest.swift \
             standalone_tvos/Tests/AudioMix/main.swift -o /tmp/nuvio-audio-mix-test
           /tmp/nuvio-audio-mix-test
+          swiftc standalone_tvos/Sources/NuvioSpatialAudioPolicy.swift \
+            standalone_tvos/Tests/SpatialAudio/main.swift -o /tmp/nuvio-spatial-audio-test
+          /tmp/nuvio-spatial-audio-test
           python3 standalone_tvos/Tests/RecentLayout/test_layout.py
 
       - name: Install XcodeGen
@@ -112,6 +115,9 @@ jobs:
           set -euo pipefail
           APP="$(find build/NuvioNativePlayer.xcarchive/Products/Applications -maxdepth 1 -name '*.app' -type d | head -n1)"
           test -n "$APP"
+          test -d "$APP/Frameworks/SpatialAudioCore.framework"
+          test -n "$(find "$APP" -name ThirdPartyNotices.txt -print -quit)"
+          test -n "$(find "$APP" -name silent-atmos.mp4 -print -quit)"
           # XcodeGen writes Info.plist from project.yml. A previous build
           # silently dropped CFBundleURLTypes and could never receive handoffs.
           python3 - "$APP/Info.plist" <<'PY'

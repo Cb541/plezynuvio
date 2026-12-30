@@ -65,6 +65,10 @@ final class NuvioSceneDelegate: UIResponder, UIWindowSceneDelegate {
         }
     }
 
+    func sceneDidEnterBackground(_ scene: UIScene) {
+        controller?.suspendSpatialAudioForBackground()
+    }
+
     private func receive(_ url: URL) {
         // NEVER log the URL: debrid links can contain bearer-like query tokens.
         NSLog("[NuvioNative] Received handoff scheme=%@ host=%@",

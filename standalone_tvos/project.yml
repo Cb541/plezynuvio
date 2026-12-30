@@ -8,6 +8,9 @@ packages:
   MPVKit:
     url: https://github.com/edde746/mpv-build
     revision: 690a755f66c21240515bb2ef84f86a9187652856
+  SpatialAudioBridge:
+    url: https://github.com/kristofferR/SpatialAudioBridge
+    exactVersion: "2.0.1"
 targets:
   NuvioNativePlayer:
     type: application
@@ -22,8 +25,8 @@ targets:
       properties:
         CFBundleDisplayName: Nuvio Player
         CFBundleName: Nuvio Player
-        CFBundleShortVersionString: "1.1.6"
-        CFBundleVersion: "14"
+        CFBundleShortVersionString: "1.1.7"
+        CFBundleVersion: "15"
         CFBundleURLTypes:
           - CFBundleURLName: com.cb541.nuvio.player
             CFBundleURLSchemes:
@@ -59,6 +62,10 @@ targets:
     dependencies:
       - package: MPVKit
         product: MPVKit
+      - package: SpatialAudioBridge
+        product: SpatialAudioBridge
+      - package: SpatialAudioBridge
+        product: SpatialAudioPlayback
 schemes:
   NuvioNativePlayer:
     build:

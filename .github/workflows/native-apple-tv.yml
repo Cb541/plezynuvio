@@ -64,6 +64,10 @@ jobs:
           swiftc standalone_tvos/Sources/NuvioPlayerEnhancements.swift \
             standalone_tvos/Tests/PlayerEnhancements/main.swift -o /tmp/nuvio-enhancements-test
           /tmp/nuvio-enhancements-test
+          swiftc standalone_tvos/Sources/NuvioAudioMix.swift \
+            standalone_tvos/Sources/NuvioSpeakerTest.swift \
+            standalone_tvos/Tests/AudioMix/main.swift -o /tmp/nuvio-audio-mix-test
+          /tmp/nuvio-audio-mix-test
           python3 standalone_tvos/Tests/RecentLayout/test_layout.py
 
       - name: Install XcodeGen

@@ -297,8 +297,33 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
     private var audioOutput = NuvioAudioOutput.system
     private var audioAutoQuality = true
     private var audioDelayMs = 0
-    private var dialogueBoost = false
-    private var reduceLoudSounds = false
+    private var audioPreset = NuvioAudioPreset.original
+    private var customMix = NuvioAudioMix()
+    private var protectImmersiveAudio = true
+    private var audioSourceKnown = false
+    private var immersiveSourcePossible = false
+    private var audioSourceLayout = ""
+    private var audioProperties: [String: String] = [:]
+    private var audioMetadataRequest = 0
+    private var audioMixRequest = 0
+    private var audioMixBusy = false
+    private var audioTrackChangeBusy = false
+    private var pendingAudioTrackID: String?
+    private var activeAudioFilter = ""
+    private var audioMixFailed = false
+    private var audioRouteObserver: NSObjectProtocol?
+    private var lastAdaptiveLayout = ""
+    private enum AudioPage { case main, mix, equalizer, diagnostics, speakerTest }
+    private var audioPage: AudioPage = .main
+    private var speakerTestChannels = 6
+    private var speakerTestPlayer: AVAudioPlayer?
+    private var speakerTestWasPlaying = false
+    private var speakerTestInProgress = false
+    private var speakerTestGeneration = 0
+    private var nativeAudioSession: NuvioNativeAudioPlayback?
+    private var nativeReplacement: NativeStreamLink?
+    private var nativeFallbackPosition: Double?
+    private var automaticNativeFallbackSeek: Double?
     private var audioSettingsBusy = false
     private var audioSettingsMessage = ""
     private var audioTrackChoices: [TrackChoice] = []
@@ -493,6 +518,14 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
             self.filmStrip.alpha = 1
         }
         configureHistoryInterface()
+        audioRouteObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main
+        ) { [weak self] notification in
+            let raw = (notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? NSNumber)?.uintValue
+            if let raw, let reason = AVAudioSession.RouteChangeReason(rawValue: raw),
+               reason == .categoryChange || reason == .override { return }
+            DispatchQueue.main.async { self?.audioRouteChanged() }
+        }
         // If a previous launch died in the decoder, tell the user WHICH stage
         // was reached. Never persist, display or log the signed media URL.
         if let unfinished = PlayerStartupDiagnostics.unfinishedPhase {
@@ -758,7 +791,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
     // Recent tiles are real UIKit controls, not the playback RemoteSurface.
     // They handle Select themselves; Back still returns to Nuvio.
     override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-        if link == nil, presses.contains(where: { $0.type == .menu }) {
+        if nativeAudioSession == nil, link == nil, presses.contains(where: { $0.type == .menu }) {
             returnToNuvio()
             return
         }
@@ -786,6 +819,12 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
             DispatchQueue.main.async { [weak self] in self?.open(media) }
             return
         }
+        if let nativeAudioSession {
+            nativeReplacement = media
+            nativeAudioSession.stopForReplacement()
+            return
+        }
+        stopSpeakerTest(resume: false)
         guard hasAppeared, isViewLoaded, view.window != nil else {
             pendingLink = media
             loadViewIfNeeded()
@@ -888,6 +927,12 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         // A paired Nuvio timestamp is authoritative over an older local card.
         offeredResumePosition = media.companionSession != nil && media.resumeSeconds > 0
             ? media.resumeSeconds : max(media.resumeSeconds, remembered)
+        automaticNativeFallbackSeek = nativeFallbackPosition
+        nativeFallbackPosition = nil
+        if automaticNativeFallbackSeek != nil {
+            offeredResumePosition = 0
+            pendingResumePercent = nil
+        }
         NuvioPlaybackLibrary.shared.opened(media)
         // Do not display the offer while the hardware decoder or HDMI mode
         // is still starting. It becomes actionable only after playback starts.
@@ -910,8 +955,22 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         audioOutput = NuvioAudioOutput(rawValue: UserDefaults.standard.integer(forKey: "Nuvio.AudioOutput")) ?? .system
         audioAutoQuality = UserDefaults.standard.object(forKey: "Nuvio.AutoAudioQuality") as? Bool ?? true
         audioDelayMs = 0
-        dialogueBoost = false
-        reduceLoudSounds = false
+        audioPreset = NuvioAudioPreset(rawValue: UserDefaults.standard.integer(forKey: "Nuvio.AudioPreset")) ?? .original
+        customMix = NuvioAudioMix.loadCustom()
+        protectImmersiveAudio = UserDefaults.standard.object(forKey: "Nuvio.ProtectImmersiveAudio") as? Bool ?? true
+        audioSourceKnown = false
+        immersiveSourcePossible = false
+        audioSourceLayout = ""
+        audioProperties = [:]
+        audioMetadataRequest += 1
+        audioMixRequest += 1
+        audioMixBusy = false
+        audioTrackChangeBusy = false
+        pendingAudioTrackID = nil
+        activeAudioFilter = ""
+        audioMixFailed = false
+        lastAdaptiveLayout = audioOutputValue(audioOutput)
+        audioPage = .main
         audioSettingsBusy = false
         audioSettingsMessage = ""
         audioTrackChoices = []
@@ -1000,12 +1059,13 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         newCore.observeProperty("time-pos", format: "double")
         newCore.observeProperty("duration", format: "double")
         newCore.observeProperty("pause", format: "flag")
+        newCore.observeProperty("aid", format: "string")
         // Do not enable full captions by default. Select only a forced
         // English track after the media publishes its subtitle tracks.
         newCore.setProperty("sid", value: "no")
         core = newCore
         if audioOutput != .system {
-            newCore.setPropertyAsync("audio-channels", value: audioOutput.mpvValue) { [weak self, weak newCore] result in
+            newCore.setPropertyAsync("audio-channels", value: audioOutputValue(audioOutput)) { [weak self, weak newCore] result in
                 guard let self, let newCore, self.core === newCore else { return }
                 if case .failure = result {
                     self.audioOutput = .system
@@ -1152,7 +1212,15 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
                     }
                     self.statusLabel.text = ""
                     self.showPanel()
-                    self.offerResumeForSevenSeconds()
+                    if let fallback = self.automaticNativeFallbackSeek {
+                        self.automaticNativeFallbackSeek = nil
+                        if fallback.isFinite, fallback > 2 {
+                            core.commandAsync(["seek", String(fallback), "absolute"]) { _ in }
+                        }
+                    } else {
+                        self.offerResumeForSevenSeconds()
+                    }
+                    self.scheduleAudioMetadata()
                     // Defer subtitles until after the video is running.
                     if self.permanentlyDisableSubtitles {
                         core.setProperty("sid", value: "no")
@@ -1283,6 +1351,8 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             switch name {
+            case "aid":
+                self.scheduleAudioMetadata()
             case "duration":
                 if let n = value as? NSNumber, n.doubleValue.isFinite {
                     self.totalSeconds = max(0, n.doubleValue)
@@ -2465,6 +2535,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
                 togglePlayback()
             }
         case .playPause:
+            if speakerTestInProgress { stopSpeakerTest(resume: true); return }
             if toolPanel == .none {
                 if lockedSeekDirection != 0 {
                     // In the locked seek menu, Play/Pause confirms the
@@ -2945,7 +3016,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
     private var returningToNuvio = false
 
     private func returnToNuvio() {
-        guard !returningToNuvio, let url = returnToNuvioURL else { return }
+        guard nativeAudioSession == nil, !returningToNuvio, let url = returnToNuvioURL else { return }
         returningToNuvio = true
         UIApplication.shared.open(url, options: [:]) { [weak self] opened in
             self?.returningToNuvio = false
@@ -2969,6 +3040,14 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
     }
 
     private func closeToolPanel() {
+        if toolPanel == .audio && audioPage != .main {
+            stopSpeakerTest(resume: true)
+            audioPage = .main
+            choiceIndex = 0
+            refreshAudioSettingsRows()
+            showPanel()
+            return
+        }
         trackRefreshID += 1
         toolPanel = .none
         picturePanel.isHidden = true
@@ -2989,11 +3068,13 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
             loadMediaInfo(request: request)
         } else {
             toolPanel = toolbarIndex == 0 ? .audio : .subtitles
+            audioPage = .main
             audioTrackChoices = []
             trackChoices = toolPanel == .audio ? audioSettingsRows() : []
             choiceIndex = 0
             renderTrackPanel()
             loadTracks(request: request)
+            if toolPanel == .audio { scheduleAudioMetadata() }
         }
         toolbarFocused = false
         updateToolbarFocus()
@@ -3010,7 +3091,15 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
                 trackLabels[i].textColor = .white.withAlphaComponent(0.86)
             }
         } else {
-            trackTitle.text = toolPanel == .audio ? "AUDIO • LEFT / RIGHT TO ADJUST" : "SUBTITLES"
+            if toolPanel == .audio {
+                switch audioPage {
+                case .main: trackTitle.text = "AUDIO • SELECT / LEFT / RIGHT"
+                case .mix: trackTitle.text = "PCM MIX • LEFT / RIGHT"
+                case .equalizer: trackTitle.text = "10-BAND EQ • LEFT / RIGHT"
+                case .diagnostics: trackTitle.text = "AUDIO OUTPUT • REFRESH"
+                case .speakerTest: trackTitle.text = "PCM SPEAKER TEST"
+                }
+            } else { trackTitle.text = "SUBTITLES" }
             if trackChoices.isEmpty {
                 trackLabels[0].text = "No tracks found (or still loading)…"
                 for i in 1..<trackLabels.count { trackLabels[i].text = "" }
@@ -3037,7 +3126,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
             if choice.id == "setting-delay" {
                 setAudioDelay(0)
             } else if choice.id != "setting-message" {
-                changeAudioSetting(choice.id, direction: 1)
+                changeAudioSetting(choice.id, direction: 1, selected: true)
             }
             return
         }
@@ -3059,24 +3148,97 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
             return
         }
         let property = toolPanel == .audio ? "aid" : "sid"
-        if toolPanel == .audio { hasSelectedPreferredAudio = true }
-        if toolPanel == .subtitles { hasSelectedSubtitlesManually = true }
-        core.setProperty(property, value: choice.id)
+        if toolPanel == .audio {
+            hasSelectedPreferredAudio = true
+            selectAudioTrack(choice.id)
+        } else {
+            hasSelectedSubtitlesManually = true
+            core.setProperty(property, value: choice.id)
+        }
         closeToolPanel()
     }
 
+    private var effectiveAudioMix: NuvioAudioMix { audioPreset.mix(custom: customMix) }
+    private var audioEffectsProtected: Bool {
+        protectImmersiveAudio && (!audioSourceKnown || immersiveSourcePossible)
+    }
+    private func setting(_ id: String, _ caption: String) -> TrackChoice {
+        TrackChoice(id: "setting-" + id, caption: caption, selected: false)
+    }
+    private func db(_ value: Int) -> String { value > 0 ? "+\(value) dB" : "\(value) dB" }
+    private func audioOutputValue(_ output: NuvioAudioOutput) -> String {
+        if output == .adaptive {
+            return NuvioImmersiveAudio.adaptiveLayout(maxChannels: AVAudioSession.sharedInstance().maximumOutputNumberOfChannels)
+        }
+        return output.mpvValue
+    }
+
     private func audioSettingsRows() -> [TrackChoice] {
-        var rows: [TrackChoice] = [
-            TrackChoice(id: "setting-output", caption: "Output: " + audioOutput.title, selected: false),
-            TrackChoice(id: "setting-quality", caption: "Auto best English audio: " + (audioAutoQuality ? "On" : "Off"), selected: false),
-            TrackChoice(id: "setting-delay", caption: "Audio delay: \(audioDelayMs) ms (Select resets)", selected: false),
-            TrackChoice(id: "setting-dialogue", caption: "Dialogue presence: " + (dialogueBoost ? "On" : "Off"), selected: false),
-            TrackChoice(id: "setting-quiet", caption: "Reduce loud sounds: " + (reduceLoudSounds ? "On" : "Off"), selected: false),
-            TrackChoice(id: "setting-message", caption: audioSettingsBusy ? "Applying audio settings…" :
-                (audioSettingsMessage.isEmpty ? "Optional effects process PCM; Atmos not verified" : audioSettingsMessage), selected: false)
-        ]
-        rows.append(contentsOf: audioTrackChoices)
-        return rows
+        let mix = effectiveAudioMix
+        let session = AVAudioSession.sharedInstance()
+        let note = audioSettingsBusy || audioMixBusy ? "Applying audio settings…" :
+            (!audioSettingsMessage.isEmpty ? audioSettingsMessage :
+                (audioEffectsProtected ? "PCM effects bypassed • immersive protection" : "PCM audio • native Atmos not verified"))
+        switch audioPage {
+        case .main:
+            return [
+                setting("native", "Try native Atmos playback…"),
+                setting("preset", "Preset: " + audioPreset.title),
+                setting("output", "Output: " + audioOutput.title),
+                setting("quality", "Auto best English audio: " + (audioAutoQuality ? "On" : "Off")),
+                setting("protect", "Protect possible immersive tracks: " + (protectImmersiveAudio ? "On" : "Off")),
+                setting("delay", "Audio delay: \(audioDelayMs) ms (Select resets)"),
+                setting("mix", "Channel levels & volume leveling…"),
+                setting("eq", "10-band equalizer…"),
+                setting("diagnostics", "Audio output diagnostics…"),
+                setting("speakers", "Speaker test…"),
+                setting("message", note)
+            ] + audioTrackChoices
+        case .mix:
+            let channelKnown = NuvioAudioMix.channelMap(audioSourceLayout)?.channels.count ?? 0
+            return [
+                setting("back", "‹ Audio"),
+                setting("center", "Center / dialogue: " + db(mix.center)),
+                setting("surround", "Surround levels: " + db(mix.surround)),
+                setting("dialogue", "Dialogue presence EQ: " + (mix.presence ? "On" : "Off")),
+                setting("quiet", "Reduce loud sounds: " + (mix.compression ? "On" : "Off")),
+                setting("leveling", "Volume leveling: " + (mix.leveling ? "On" : "Off")),
+                setting("resetmix", "Reset custom mix"),
+                setting("message", channelKnown > 2 ? note : "Channel trims need a recognized surround source")
+            ]
+        case .equalizer:
+            var rows = [setting("back", "‹ Audio"), setting("reseteq", "Reset equalizer")]
+            for (index, frequency) in NuvioAudioMix.frequencies.enumerated() {
+                let label = frequency >= 1000 ? "\(frequency / 1000) kHz" : "\(frequency) Hz"
+                rows.append(setting("band-\(index)", label + ": " + db(mix.bands[index])))
+            }
+            rows.append(setting("message", note))
+            return rows
+        case .diagnostics:
+            let route = session.currentRoute.outputs.map { $0.portName }.joined(separator: ", ")
+            return [
+                setting("back", "‹ Audio"),
+                setting("refreshdiagnostics", "Refresh measurements"),
+                setting("message", "Source: " + (audioProperties["codecName"] ?? "Unknown")),
+                setting("message", "Source layout: " + (audioSourceLayout.isEmpty ? "Unknown" : audioSourceLayout)),
+                setting("message", "Source rate / format: " + (audioProperties["inputRate"] ?? "?") + " Hz / " + (audioProperties["inputFormat"] ?? "?")),
+                setting("message", "MPV output: " + (audioProperties["outputLayout"] ?? "?") + " · " + (audioProperties["outputRate"] ?? "?") + " Hz"),
+                setting("message", "Output sample format: " + (audioProperties["outputFormat"] ?? "?")),
+                setting("message", "Route: " + (route.isEmpty ? "Unknown" : route)),
+                setting("message", "tvOS channels: \(session.outputNumberOfChannels) · max \(session.maximumOutputNumberOfChannels)"),
+                setting("message", "Object audio: " + (immersiveSourcePossible ? "Possible source; output unverified" : "Not identified")),
+                setting("message", activeAudioFilter.isEmpty ? "Effects: bypassed / neutral" : "Effects: PCM filter requested"),
+                setting("message", note)
+            ]
+        case .speakerTest:
+            let names = speakerTestChannels == 8 ? NuvioSpeakerTest.names71 : NuvioSpeakerTest.names51
+            return [setting("back", "‹ Audio"),
+                    setting("testlayout", "Test layout: \(speakerTestChannels == 8 ? "7.1" : "5.1")"),
+                    setting("message", "Route reports max \(session.maximumOutputNumberOfChannels) channels"),
+                    setting("message", "Turn volume down; select each speaker")] +
+                names.enumerated().map { setting("test-\($0.offset)", "Play • " + $0.element) } +
+                [setting("message", "PCM test only; no Atmos height verification"), setting("message", note)]
+        }
     }
 
     private func refreshAudioSettingsRows() {
@@ -3085,7 +3247,13 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         choiceIndex = min(choiceIndex, max(0, trackChoices.count - 1))
         renderTrackPanel()
     }
-
+    private func showAudioPage(_ page: AudioPage) {
+        stopSpeakerTest(resume: true)
+        audioPage = page
+        choiceIndex = 0
+        if page == .diagnostics { scheduleAudioMetadata() }
+        refreshAudioSettingsRows()
+    }
     private func setAudioDelay(_ milliseconds: Int) {
         guard let core, !audioSettingsBusy else { return }
         let previous = audioDelayMs
@@ -3104,19 +3272,42 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
             self.refreshAudioSettingsRows()
         }
     }
-
-    private func changeAudioSetting(_ id: String, direction: Int) {
+    private func changeAudioSetting(_ id: String, direction: Int, selected: Bool = false) {
         guard let core, !audioSettingsBusy else { return }
+        if id == "setting-native" { if selected { confirmNativeAudio() }; return }
+        if id == "setting-back" { if selected { showAudioPage(.main) }; return }
+        if id == "setting-mix" { if selected { showAudioPage(.mix) }; return }
+        if id == "setting-eq" { if selected { showAudioPage(.equalizer) }; return }
+        if id == "setting-diagnostics" { if selected { showAudioPage(.diagnostics) }; return }
+        if id == "setting-speakers" { if selected { showAudioPage(.speakerTest) }; return }
+        if id == "setting-refreshdiagnostics" { if selected { scheduleAudioMetadata() }; return }
+        if id.hasPrefix("setting-test-"), let index = Int(id.dropFirst("setting-test-".count)) {
+            if selected { testSpeaker(index) }
+            return
+        }
         audioSettingsMessage = ""
         switch id {
+        case "setting-testlayout":
+            stopSpeakerTest(resume: true)
+            speakerTestChannels = speakerTestChannels == 6 ? 8 : 6
+        case "setting-preset":
+            let count = NuvioAudioPreset.allCases.count
+            audioPreset = NuvioAudioPreset(rawValue: (audioPreset.rawValue + direction + count) % count) ?? .original
+            saveMixAndApply()
+        case "setting-protect":
+            protectImmersiveAudio = selected ? !protectImmersiveAudio : direction > 0
+            UserDefaults.standard.set(protectImmersiveAudio, forKey: "Nuvio.ProtectImmersiveAudio")
+            applyAudioMix()
         case "setting-output":
             let previous = audioOutput
             let count = NuvioAudioOutput.allCases.count
             let next = NuvioAudioOutput(rawValue: (previous.rawValue + direction + count) % count) ?? .system
             audioOutput = next
             audioSettingsBusy = true
+            let value = audioOutputValue(next)
+            lastAdaptiveLayout = value
             refreshAudioSettingsRows()
-            core.setPropertyAsync("audio-channels", value: next.mpvValue) { [weak self, weak core] result in
+            core.setPropertyAsync("audio-channels", value: value) { [weak self, weak core] result in
                 guard let self, let core, self.core === core else { return }
                 self.audioSettingsBusy = false
                 if case .success = result {
@@ -3124,38 +3315,278 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
                 } else {
                     self.audioOutput = previous
                     self.audioSettingsMessage = "Output rejected; previous layout retained"
-                    core.setProperty("audio-channels", value: previous.mpvValue)
+                    core.setProperty("audio-channels", value: self.audioOutputValue(previous))
                 }
+                self.scheduleAudioMetadata()
                 self.refreshAudioSettingsRows()
             }
         case "setting-quality":
-            audioAutoQuality = direction > 0 ? !audioAutoQuality : false
+            audioAutoQuality = selected ? !audioAutoQuality : direction > 0
             UserDefaults.standard.set(audioAutoQuality, forKey: "Nuvio.AutoAudioQuality")
-            // Do not override a manual track selection mid-movie. Applies
-            // from the next stream (and if startup selection is still pending).
-            refreshAudioSettingsRows()
-        case "setting-delay":
-            setAudioDelay(audioDelayMs + direction * 25)
-        case "setting-dialogue", "setting-quiet":
-            let oldDialogue = dialogueBoost
-            let oldQuiet = reduceLoudSounds
-            if id == "setting-dialogue" { dialogueBoost.toggle() } else { reduceLoudSounds.toggle() }
-            audioSettingsBusy = true
-            let filter = NuvioAudioQuality.filter(dialogue: dialogueBoost, quiet: reduceLoudSounds)
-            refreshAudioSettingsRows()
-            core.setPropertyAsync("af", value: filter) { [weak self, weak core] result in
+        case "setting-delay": setAudioDelay(audioDelayMs + direction * 25)
+        case "setting-center", "setting-surround", "setting-dialogue", "setting-quiet",
+             "setting-leveling", "setting-resetmix", "setting-reseteq":
+            var mix = effectiveAudioMix
+            switch id {
+            case "setting-center": mix.center = selected ? 0 : NuvioAudioMix.clamp(mix.center + direction)
+            case "setting-surround": mix.surround = selected ? 0 : NuvioAudioMix.clamp(mix.surround + direction)
+            case "setting-dialogue": mix.presence = selected ? !mix.presence : direction > 0
+            case "setting-quiet": mix.compression = selected ? !mix.compression : direction > 0
+            case "setting-leveling": mix.leveling = selected ? !mix.leveling : direction > 0
+            case "setting-resetmix": if selected { mix = NuvioAudioMix() }
+            case "setting-reseteq": if selected { mix.bands = NuvioAudioMix().bands }
+            default: break
+            }
+            customMix = mix.sanitized()
+            audioPreset = .custom
+            saveMixAndApply()
+        default:
+            if id.hasPrefix("setting-band-"), let index = Int(id.dropFirst("setting-band-".count)) {
+                var mix = effectiveAudioMix
+                guard mix.bands.indices.contains(index) else { return }
+                mix.bands[index] = selected ? 0 : NuvioAudioMix.clamp(mix.bands[index] + direction)
+                customMix = mix
+                audioPreset = .custom
+                saveMixAndApply()
+            }
+        }
+        refreshAudioSettingsRows()
+    }
+
+    private func saveMixAndApply() {
+        customMix.saveCustom()
+        UserDefaults.standard.set(audioPreset.rawValue, forKey: "Nuvio.AudioPreset")
+        applyAudioMix()
+    }
+    private func applyAudioMix() {
+        audioMixRequest += 1
+        let request = audioMixRequest
+        guard let core, !audioMixBusy, !audioTrackChangeBusy else { return }
+        let graph = !audioSourceKnown || audioEffectsProtected ? "" : effectiveAudioMix.filter(layout: audioSourceLayout)
+        guard graph != activeAudioFilter || audioMixFailed else { refreshAudioSettingsRows(); return }
+        audioMixBusy = true
+        audioMixFailed = false
+        refreshAudioSettingsRows()
+        core.setPropertyAsync("af", value: graph) { [weak self, weak core] result in
+            guard let self, let core, self.core === core else { return }
+            self.audioMixBusy = false
+            switch result {
+            case .success: self.activeAudioFilter = graph
+            case .failure:
+                self.activeAudioFilter = ""
+                self.audioMixFailed = true
+                self.audioSettingsMessage = "PCM filter rejected; restoring original audio"
+                core.setProperty("af", value: "")
+            }
+            self.refreshAudioSettingsRows()
+            if let pending = self.pendingAudioTrackID {
+                self.pendingAudioTrackID = nil
+                self.selectAudioTrack(pending)
+            } else if self.audioMixRequest != request { self.applyAudioMix() }
+        }
+    }
+    private func selectAudioTrack(_ id: String) {
+        guard let core else { return }
+        // Serialize audio filter updates and track selection. A pan graph
+        // authored for a 7.1 source must never leak into a stereo track.
+        if audioMixBusy || audioTrackChangeBusy {
+            pendingAudioTrackID = id
+            return
+        }
+        audioTrackChangeBusy = true
+        audioSourceKnown = false
+        audioSourceLayout = ""
+        audioMetadataRequest += 1
+        audioMixRequest += 1
+        core.setPropertyAsync("af", value: "") { [weak self, weak core] result in
+            guard let self, let core, self.core === core else { return }
+            if case .failure = result {
+                self.audioTrackChangeBusy = false
+                self.audioSettingsMessage = "Could not remove old PCM filter; track unchanged"
+                self.pendingAudioTrackID = nil
+                self.scheduleAudioMetadata()
+                return
+            }
+            self.activeAudioFilter = ""
+            core.setPropertyAsync("aid", value: id) { [weak self, weak core] _ in
                 guard let self, let core, self.core === core else { return }
-                self.audioSettingsBusy = false
-                if case .failure = result {
-                    self.dialogueBoost = oldDialogue
-                    self.reduceLoudSounds = oldQuiet
-                    self.audioSettingsMessage = "Effect unavailable; previous audio restored"
-                    core.setProperty("af", value: NuvioAudioQuality.filter(dialogue: oldDialogue, quiet: oldQuiet))
+                self.audioTrackChangeBusy = false
+                if let next = self.pendingAudioTrackID {
+                    self.pendingAudioTrackID = nil
+                    self.selectAudioTrack(next)
+                } else {
+                    self.scheduleAudioMetadata()
                 }
+            }
+        }
+    }
+    private func scheduleAudioMetadata() {
+        guard let core, !audioTrackChangeBusy else { return }
+        audioMetadataRequest += 1
+        let request = audioMetadataRequest
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.65) { [weak self, weak core] in
+            guard let self, let core, self.core === core, self.audioMetadataRequest == request, !self.audioTrackChangeBusy else { return }
+            let keys = [
+                ("codecName", "audio-codec-name"), ("codec", "current-tracks/audio/codec"),
+                ("title", "current-tracks/audio/title"), ("profile", "current-tracks/audio/codec-desc"),
+                ("layout", "audio-params/hr-channels"), ("layoutRaw", "audio-params/channels"),
+                ("inputRate", "audio-params/samplerate"), ("inputFormat", "audio-params/format"),
+                ("outputLayout", "audio-out-params/hr-channels"), ("outputRate", "audio-out-params/samplerate"),
+                ("outputFormat", "audio-out-params/format")
+            ]
+            var values: [String: String] = [:]
+            let group = DispatchGroup()
+            for (name, property) in keys {
+                group.enter()
+                core.getPropertyAsync(property) { result in
+                    if case .success(let value) = result, let value { values[name] = value }
+                    group.leave()
+                }
+            }
+            group.notify(queue: .main) { [weak self, weak core] in
+                guard let self, let core, self.core === core, self.audioMetadataRequest == request, !self.audioTrackChangeBusy else { return }
+                self.audioProperties = values
+                let codec = (values["codec"] ?? "") + " " + (values["codecName"] ?? "")
+                self.audioSourceKnown = !codec.trimmingCharacters(in: .whitespaces).isEmpty
+                self.immersiveSourcePossible = NuvioImmersiveAudio.hint(codec: codec,
+                    title: values["title"] ?? "", profile: values["profile"] ?? "")
+                let human = values["layout"] ?? ""
+                self.audioSourceLayout = NuvioAudioMix.channelMap(human) != nil ? human : (values["layoutRaw"] ?? human)
+                self.applyAudioMix()
                 self.refreshAudioSettingsRows()
             }
-        default: break
         }
+    }
+    private func audioRouteChanged() {
+        stopSpeakerTest(resume: true)
+        guard let core else { return }
+        if audioOutput == .adaptive {
+            let next = audioOutputValue(.adaptive)
+            if lastAdaptiveLayout != next {
+                lastAdaptiveLayout = next
+                core.setPropertyAsync("audio-channels", value: next) { [weak self, weak core] result in
+                    guard let self, let core, self.core === core else { return }
+                    if case .failure = result {
+                        core.setProperty("audio-channels", value: "auto-safe")
+                        self.audioSettingsMessage = "Route adaptive rejected; system auto requested"
+                    }
+                    self.scheduleAudioMetadata()
+                }
+            }
+        }
+        scheduleAudioMetadata()
+    }
+
+    private func testSpeaker(_ index: Int) {
+        guard let core, !speakerTestInProgress, !audioMixBusy, !audioTrackChangeBusy,
+              !isPreparingPlayback, !waitingForFirstFrame, !displayNegotiationPending,
+              targetSeconds == nil, mainFramePreviewOrigin == nil,
+              let data = NuvioSpeakerTest.wav(channels: speakerTestChannels, selected: index) else { return }
+        speakerTestGeneration += 1
+        let generation = speakerTestGeneration
+        speakerTestInProgress = true
+        speakerTestWasPlaying = playing
+        let names = speakerTestChannels == 8 ? NuvioSpeakerTest.names71 : NuvioSpeakerTest.names51
+        audioSettingsMessage = "Testing " + names[index]
+        refreshAudioSettingsRows()
+        core.setPropertyAsync("pause", value: "yes") { [weak self, weak core] result in
+            guard let self, let core, self.core === core,
+                  self.speakerTestGeneration == generation else { return }
+            if case .failure = result {
+                self.audioSettingsMessage = "Could not pause playback for speaker test"
+                self.stopSpeakerTest(resume: true)
+                return
+            }
+            do {
+                let tone = try AVAudioPlayer(data: data)
+                self.speakerTestPlayer = tone
+                tone.volume = 0.5
+                guard tone.play() else { throw NSError(domain: "NuvioSpeakerTest", code: 1) }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+                    guard let self, self.speakerTestGeneration == generation else { return }
+                    self.audioSettingsMessage = "Test complete • confirm sound at speaker"
+                    self.stopSpeakerTest(resume: true)
+                }
+            } catch {
+                self.audioSettingsMessage = "Multichannel test unavailable on this route"
+                self.stopSpeakerTest(resume: true)
+            }
+        }
+    }
+    private func stopSpeakerTest(resume: Bool) {
+        guard speakerTestInProgress else { return }
+        speakerTestGeneration += 1
+        speakerTestPlayer?.stop()
+        speakerTestPlayer = nil
+        speakerTestInProgress = false
+        if resume && speakerTestWasPlaying { core?.setProperty("pause", value: "no") }
+        speakerTestWasPlaying = false
+        refreshAudioSettingsRows()
+    }
+
+    private func confirmNativeAudio() {
+        guard let media = link, core != nil, !isPreparingPlayback, !waitingForFirstFrame,
+              !displayNegotiationPending, presentedViewController == nil else { return }
+        guard NuvioImmersiveAudio.nativeContainerCandidate(media.url) else {
+            audioSettingsMessage = "Native mode cannot play this container; use custom PCM playback"
+            refreshAudioSettingsRows()
+            return
+        }
+        let playback = playbackGeneration
+        let alert = UIAlertController(title: "Try native Atmos playback?",
+            message: "Uses Apple's player with no PCM effects. Custom picture controls, seek previews and external subtitles are unavailable in this mode. Compatible streams may preserve Atmos; verify on your soundbar. If the stream fails, Nuvio Player will reopen it.", preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        alert.addAction(UIAlertAction(title: "Try Native Playback", style: .default) { [weak self] _ in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                guard let self, self.playbackGeneration == playback else { return }
+                self.startNativeAudio(media)
+            }
+        })
+        present(alert, animated: true)
+    }
+    private func startNativeAudio(_ media: NativeStreamLink) {
+        guard let core, link?.url == media.url, link?.companionSession == media.companionSession,
+              nativeAudioSession == nil, presentedViewController == nil else { return }
+        let position = mainFramePreviewOrigin ?? mainFramePreviewRestoreTarget ?? core.timePos
+        let duration = core.duration > 0 ? core.duration : totalSeconds
+        let native = NuvioNativeAudioPlayback(media: media, startAt: position, originalDuration: duration,
+            autoEnglish: audioAutoQuality, disableSubtitles: permanentlyDisableSubtitles)
+        // Dispose MPV and its video/audio resources before starting AVKit.
+        leavePlayback(returnToCompanion: false)
+        nativeAudioSession = native
+        native.onProgress = { [weak self] position, duration in
+            self?.recordNativeHistory(media, position: position, duration: duration, finished: false)
+        }
+        native.onFinish = { [weak self, weak native] outcome, position, duration in
+            guard let self, let native, self.nativeAudioSession === native else { return }
+            self.nativeAudioSession = nil
+            self.recordNativeHistory(media, position: position, duration: duration, finished: outcome == .ended)
+            self.historyHome.reload()
+            if let replacement = self.nativeReplacement {
+                self.nativeReplacement = nil
+                self.open(replacement)
+                return
+            }
+            if outcome == .failed {
+                self.nativeFallbackPosition = position
+                self.open(media)
+                return
+            }
+            if outcome != .replaced, let session = media.companionSession,
+               (position > 2 || outcome == .ended),
+               let receipt = NuvioCompanionReceipt.receipt(session: session,
+                    position: position, duration: duration, finished: outcome == .ended) {
+                UIApplication.shared.open(receipt, options: [:], completionHandler: nil)
+            }
+        }
+        native.present(from: self)
+    }
+    private func recordNativeHistory(_ media: NativeStreamLink, position: Double, duration: Double, finished: Bool) {
+        guard position.isFinite, duration.isFinite, duration > 0, position >= 0,
+              position <= duration + 2, position > 2 || finished else { return }
+        let watched = finished ? duration : min(position, duration)
+        NuvioPlaybackLibrary.shared.update(media, position: watched, duration: duration,
+            finished: finished || watched / duration >= 0.95, frame: nil)
     }
 
     // Select only once per opened file, after the HDMI startup gate finishes.
@@ -3173,7 +3604,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
                       self.audioAutoQuality, !self.hasSelectedPreferredAudio else { return }
                 let count = min(96, max(0, Int((try? result.get()) ?? "") ?? 0))
                 guard count > 0 else { return }
-                let keys = ["type", "id", "lang", "title", "codec", "audio-channels", "demux-channel-count", "demux-channels", "demux-bitrate"]
+                let keys = ["type", "id", "lang", "title", "codec", "codec-desc", "audio-channels", "demux-channel-count", "demux-channels", "demux-bitrate"]
                 var tracks = Array(repeating: [String: String](), count: count)
                 let group = DispatchGroup()
                 for index in 0..<count {
@@ -3199,7 +3630,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
                     self.hasSelectedPreferredAudio = true
                     // With no English audio, preserve the source's existing default.
                     if let bestID {
-                        audioCore.setProperty("aid", value: bestID)
+                        self.selectAudioTrack(bestID)
                     }
                 }
             }
@@ -3926,7 +4357,10 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         }
     }
 
-    private func leavePlayback(naturalEnd: Bool = false) {
+    private func leavePlayback(naturalEnd: Bool = false, returnToCompanion: Bool = true) {
+        stopSpeakerTest(resume: false)
+        audioMixRequest += 1
+        audioMetadataRequest += 1
         resumeOfferTimeout?.cancel()
         resumeOfferTimeout = nil
         // Take the receipt before clearing the decoder or preview state.
@@ -4027,7 +4461,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         updateFocusIfNeeded()
         // A normal exit/EOF returns the one-shot progress receipt to Nuvio.
         // No app switch on Home, backgrounding, or a new incoming stream.
-        if let receipt {
+        if returnToCompanion, let receipt {
             UIApplication.shared.open(receipt, options: [:]) { success in
                 if !success { NSLog("[NuvioCompanion] Return unavailable; local history retained") }
             }
@@ -4321,6 +4755,8 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
     }
 
     deinit {
+        if let audioRouteObserver { NotificationCenter.default.removeObserver(audioRouteObserver) }
+        speakerTestPlayer?.stop()
         introLookupTask?.cancel()
         skipIntroOfferTimeout?.cancel()
         clock?.invalidate()

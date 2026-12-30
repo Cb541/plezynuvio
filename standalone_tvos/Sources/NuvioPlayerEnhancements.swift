@@ -92,7 +92,7 @@ enum NuvioClarity: Int, CaseIterable {
 }
 
 enum NuvioAudioOutput: Int, CaseIterable {
-    case system, original, stereo, surround51, surround71
+    case system, original, stereo, surround51, surround71, adaptive
     var title: String {
         switch self {
         case .system: return "System auto (safe)"
@@ -100,6 +100,7 @@ enum NuvioAudioOutput: Int, CaseIterable {
         case .stereo: return "Stereo"
         case .surround51: return "Up to 5.1"
         case .surround71: return "Up to 7.1"
+        case .adaptive: return "Route adaptive"
         }
     }
     var mpvValue: String {
@@ -109,6 +110,7 @@ enum NuvioAudioOutput: Int, CaseIterable {
         case .stereo: return "stereo"
         case .surround51: return "mono,stereo,5.1"
         case .surround71: return "mono,stereo,5.1,7.1"
+        case .adaptive: return "auto-safe"
         }
     }
 }
@@ -125,11 +127,12 @@ enum NuvioAudioQuality {
                           "described video"].contains(where: title.contains)
         guard !commentary else { return nil }
         let codec = (track["codec"] ?? "").lowercased()
+        let profile = (track["codec-desc"] ?? "").lowercased()
         let declared = Int(track["demux-channel-count"] ?? "") ?? Int(track["audio-channels"] ?? "")
         let layout = ((track["demux-channels"] ?? "") + " " + title).lowercased()
         let channels = max(1, min(8, declared ?? (layout.contains("7.1") ? 8 : (layout.contains("5.1") ? 6 : 2))))
         let lossless = ["truehd", "mlp", "flac", "alac", "pcm", "dts-hd ma",
-                        "dts-hd master"].contains(where: (codec + " " + title).contains)
+                        "dts-hd master", "dts-hd ma", "dts hd ma"].contains(where: (codec + " " + title + " " + profile).contains)
         let codecScore = lossless ? 70 : (codec.contains("eac3") || codec.contains("dts") ? 45 :
             (codec.contains("ac3") || codec.contains("aac") ? 30 : 10))
         let bitrate = min(20, max(0, (Int(track["demux-bitrate"] ?? "") ?? 0) / 100_000))

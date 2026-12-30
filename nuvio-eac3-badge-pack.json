@@ -172,32 +172,6 @@
       "type": "filter"
     },
     {
-      "borderColor": "#FF5E83C2",
-      "groupId": "ga",
-      "id": "a-dp",
-      "imageURL": "https://raw.githubusercontent.com/nobnobz/Omni-Template-Bot-Bid-Raiser/main/Other/white%20regex%20tags/white_DDPLUS.png",
-      "isEnabled": true,
-      "name": "DD+",
-      "pattern": "(?i)^(?=.*(?:\\bddp|\\bdd\\+|\\beac-?3|\\be-?ac-?3))(?!.*\\batmos\\b)(?!.*\\btrue[\\s._-]?hd\\b)",
-      "tagColor": "#125E83C2",
-      "tagStyle": "filled and bordered",
-      "textColor": "#EAF1FF",
-      "type": "filter"
-    },
-    {
-      "borderColor": "#FF6B7280",
-      "groupId": "ga",
-      "id": "a-dd",
-      "imageURL": "https://raw.githubusercontent.com/nobnobz/Omni-Template-Bot-Bid-Raiser/main/Other/white%20regex%20tags/white_DD.png",
-      "isEnabled": true,
-      "name": "DD",
-      "pattern": "(?i)^(?=.*\\b(?:dd[\\s._-]?5[. -]?1|dd[25][. ][01]|dd(?![pA-Za-z+])\\b|\\bac-?3|\\bdolby[\\s.-]?digital\\b|\\bdolbyd\\b))(?!.*\\b(?:ddp|dd\\+|eac-?3|e-?ac-?3)\\b)(?!.*\\btrue[\\s._-]?hd\\b)(?!.*\\batmos\\b).*$",
-      "tagColor": "#106B7280",
-      "tagStyle": "filled and bordered",
-      "textColor": "#DCE3EA",
-      "type": "filter"
-    },
-    {
       "borderColor": "#FF00A3A3",
       "groupId": "ga",
       "id": "a-dtsx",
@@ -234,19 +208,6 @@
       "tagColor": "#122D8F96",
       "tagStyle": "filled and bordered",
       "textColor": "#EAFBFC",
-      "type": "filter"
-    },
-    {
-      "borderColor": "#FF4F7C82",
-      "groupId": "ga",
-      "id": "a-dts",
-      "imageURL": "https://raw.githubusercontent.com/nobnobz/Omni-Template-Bot-Bid-Raiser/main/Other/white%20regex%20tags/white_dts.png",
-      "isEnabled": true,
-      "name": "DTS",
-      "pattern": "(?i)^(?=.*\\bDTS\\b)(?!.*\\bdts[-_. ]?(?:hd|ma|xll|x)\\b)",
-      "tagColor": "#104F7C82",
-      "tagStyle": "filled and bordered",
-      "textColor": "#E5F2F3",
       "type": "filter"
     },
     {

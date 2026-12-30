@@ -296,6 +296,10 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
     }
     private var audioOutput = NuvioAudioOutput.system
     private var audioAutoQuality = true
+    private var autoNativeDolby = true
+    private var startupAudioRequest = 0
+    /// Set only by automatic negotiation; restore normal PCM selection on failure.
+    private var nativeDolbyFallbackTrackID: String?
     private var audioDelayMs = 0
     private var audioPreset = NuvioAudioPreset.original
     private var customMix = NuvioAudioMix()
@@ -966,6 +970,9 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         claritySourceSize = nil
         audioOutput = NuvioAudioOutput(rawValue: UserDefaults.standard.integer(forKey: "Nuvio.AudioOutput")) ?? .system
         audioAutoQuality = UserDefaults.standard.object(forKey: "Nuvio.AutoAudioQuality") as? Bool ?? true
+        autoNativeDolby = UserDefaults.standard.object(forKey: "Nuvio.AutoNativeDolby") as? Bool ?? true
+        startupAudioRequest += 1
+        nativeDolbyFallbackTrackID = nil
         audioDelayMs = 0
         audioPreset = NuvioAudioPreset(rawValue: UserDefaults.standard.integer(forKey: "Nuvio.AudioPreset")) ?? .original
         customMix = NuvioAudioMix.loadCustom()
@@ -1242,7 +1249,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
                         self.attachInitialSubtitleIfAvailable()
                         self.scheduleForcedEnglishSubtitleSelection()
                     }
-                    self.schedulePreferredEnglishAudioSelection()
+                    self.scheduleStartupAudioSelection()
                     self.showPanel()
                 case .failure(let error):
                     self.displayNegotiationPending = false
@@ -1498,6 +1505,9 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
                     self.applyPictureTransform()
                 }
             case "end-file":
+                self.startupAudioRequest += 1
+                self.nativeDolbyOperation += 1
+                self.nativeDolbyFallbackTrackID = nil
                 self.stopSpatialAudio(message: "", resumeHeld: false)
                 if self.waitingForFirstFrame {
                     self.waitingForFirstFrame = false
@@ -3258,6 +3268,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         let property = toolPanel == .audio ? "aid" : "sid"
         if toolPanel == .audio {
             hasSelectedPreferredAudio = true
+            nativeDolbyFallbackTrackID = nil
             selectAudioTrack(choice.id)
             // Stay in the track page so the new checkmark and status are visible.
             return
@@ -3330,6 +3341,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
             return [setting("back", "‹ Audio"),
                     setting("output", "PCM channel layout", audioOutput.title),
                     setting("quality", "Best English audio", audioAutoQuality ? "On" : "Off"),
+                    setting("autonative", "Auto Native Dolby (DD+)", autoNativeDolby ? "On" : "Off"),
                     setting("delay", "Audio delay", "\(audioDelayMs) ms")]
         case .mix:
             return [setting("back", "‹ Audio"),
@@ -3434,10 +3446,16 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
     private func changeAudioSetting(_ id: String, direction: Int, selected: Bool = false) {
         guard let core else { return }
         if id == "setting-spatial" {
+            hasSelectedPreferredAudio = true
+            nativeDolbyFallbackTrackID = nil
             requestSpatialAudio(selected ? spatialPhase == .off : direction > 0)
             return
         }
         if id == "setting-native" {
+            // A manual toggle is authoritative for this video only; the saved
+            // automatic preference is separate and applies to the next title.
+            hasSelectedPreferredAudio = true
+            nativeDolbyFallbackTrackID = nil
             requestNativeDolby(selected ? !nativeDolbyRequested : direction > 0)
             return
         }
@@ -3477,6 +3495,8 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
             audioPreset = NuvioAudioPreset(rawValue: (audioPreset.rawValue + direction + count) % count) ?? .original
             saveMixAndApply()
         case "setting-output":
+            hasSelectedPreferredAudio = true
+            nativeDolbyFallbackTrackID = nil
             if spatialPhase != .off { stopSpatialAudio(message: "Using decoded PCM for channel layout changes.") }
             let previous = audioOutput
             let count = NuvioAudioOutput.allCases.count
@@ -3512,6 +3532,15 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         case "setting-quality":
             audioAutoQuality = selected ? !audioAutoQuality : direction > 0
             UserDefaults.standard.set(audioAutoQuality, forKey: "Nuvio.AutoAudioQuality")
+        case "setting-autonative":
+            autoNativeDolby = selected ? !autoNativeDolby : direction > 0
+            UserDefaults.standard.set(autoNativeDolby, forKey: "Nuvio.AutoNativeDolby")
+            // Enabling explicitly can try the current video, but respect its
+            // selected language and do not repeat the automatic English choice.
+            if autoNativeDolby && !nativeDolbyRequested && spatialPhase == .off {
+                hasSelectedPreferredAudio = false
+                scheduleStartupAudioSelection(nativeOnly: true)
+            }
         case "setting-delay": setAudioDelay(audioDelayMs + direction * 25)
         case "setting-center", "setting-surround", "setting-dialogue", "setting-quiet",
              "setting-leveling", "setting-resetmix", "setting-reseteq":
@@ -3543,6 +3572,8 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
     }
 
     private func saveMixAndApply() {
+        hasSelectedPreferredAudio = true
+        nativeDolbyFallbackTrackID = nil
         customMix.saveCustom()
         UserDefaults.standard.set(audioPreset.rawValue, forKey: "Nuvio.AudioPreset")
         if spatialPhase != .off { stopSpatialAudio(message: "Using decoded PCM for sound presets.") }
@@ -3998,7 +4029,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
             return
         }
         if !enabled {
-            switchDolbyTransport(false, trackID: nil,
+            switchDolbyTransport(false, trackID: nativeDolbyFallbackTrackID,
                                  message: "PCM output restored")
             return
         }
@@ -4077,6 +4108,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
                 self.audioFilterVerified = false
                 self.audioSourceKnown = false
                 self.audioSourceLayout = ""
+                if !enabled || !success { self.nativeDolbyFallbackTrackID = nil }
                 if success {
                     self.audioSettingsMessage = enabled ? "Checking native Dolby output…" : message
                     self.scheduleAudioMetadata()
@@ -4096,7 +4128,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
                 self.setAudioOption(core, "audio-spdif", "") { _ in
                     self.setAudioOption(core, "ao", "") { _ in
                         self.setAudioOption(core, "audio-channels", self.audioOutputValue(self.audioOutput)) { _ in
-                            core.setPropertyAsync("aid", value: previousID) { _ in finish(false) }
+                            core.setPropertyAsync("aid", value: self.nativeDolbyFallbackTrackID ?? previousID) { _ in finish(false) }
                         }
                     }
                 }
@@ -4131,13 +4163,14 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
                     let outputFormat = (try? format.get()) ?? ""
                     if NuvioImmersiveAudio.nativeOutputVerified(driver: driverName, format: outputFormat) {
                         self.nativeDolbyVerified = true
+                        self.nativeDolbyFallbackTrackID = nil
                         self.audioSettingsMessage = "Native DD+ active • verify Atmos on soundbar"
                         self.scheduleAudioMetadata()
                         self.refreshAudioSettingsRows()
                     } else if attempt < 2 {
                         self.verifyNativeDolby(operation: operation, attempt: attempt + 1)
                     } else {
-                        self.switchDolbyTransport(false, trackID: nil,
+                        self.switchDolbyTransport(false, trackID: self.nativeDolbyFallbackTrackID,
                             message: "Native DD+ not negotiated; PCM restored")
                     }
                 }
@@ -4156,24 +4189,38 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         }
     }
 
-    // Select only once per opened file, after the HDMI startup gate finishes.
-    // Keep manual selection authoritative; don't override a later user choice.
-    private func schedulePreferredEnglishAudioSelection() {
-        guard audioAutoQuality, !hasSelectedPreferredAudio, let audioCore = core else { return }
+    // Select at most once per opened file, after the HDMI startup gate finishes.
+    // The automatic Dolby attempt and English-quality selection share one inventory
+    // so neither can undo the other. A manual audio choice cancels pending startup work.
+    private func scheduleStartupAudioSelection(nativeOnly: Bool = false, attempt: Int = 0) {
+        guard (autoNativeDolby || (!nativeOnly && audioAutoQuality)), !hasSelectedPreferredAudio,
+              !nativeDolbyRequested, spatialPhase == .off, let audioCore = core else { return }
+        startupAudioRequest += 1
+        let request = startupAudioRequest
         let generation = playbackGeneration
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self, weak audioCore] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + (attempt == 0 ? 0.75 : 0.5)) { [weak self, weak audioCore] in
             guard let self, let audioCore, self.core === audioCore,
-                  self.playbackGeneration == generation,
-                  self.audioAutoQuality, !self.hasSelectedPreferredAudio else { return }
+                  self.playbackGeneration == generation, self.startupAudioRequest == request,
+                  !self.hasSelectedPreferredAudio else { return }
             audioCore.getPropertyAsync("track-list/count") { [weak self, weak audioCore] result in
                 guard let self, let audioCore, self.core === audioCore,
-                      self.playbackGeneration == generation,
-                      self.audioAutoQuality, !self.hasSelectedPreferredAudio else { return }
+                      self.playbackGeneration == generation, self.startupAudioRequest == request,
+                      !self.hasSelectedPreferredAudio else { return }
                 let count = min(96, max(0, Int((try? result.get()) ?? "") ?? 0))
-                guard count > 0 else { return }
-                let keys = ["type", "id", "lang", "title", "codec", "codec-desc", "audio-channels", "demux-channel-count", "demux-channels", "demux-bitrate"]
+                guard count > 0 else {
+                    if attempt < 2 { self.scheduleStartupAudioSelection(nativeOnly: nativeOnly, attempt: attempt + 1) }
+                    return
+                }
+                let keys = ["type", "id", "lang", "title", "codec", "codec-desc", "selected",
+                            "audio-channels", "demux-channel-count", "demux-channels", "demux-bitrate"]
                 var tracks = Array(repeating: [String: String](), count: count)
+                var currentID: String?
                 let group = DispatchGroup()
+                group.enter()
+                audioCore.getPropertyAsync("current-tracks/audio/id") { result in
+                    currentID = try? result.get()
+                    group.leave()
+                }
                 for index in 0..<count {
                     for key in keys {
                         group.enter()
@@ -4187,20 +4234,61 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
                 }
                 group.notify(queue: .main) { [weak self, weak audioCore] in
                     guard let self, let audioCore, self.core === audioCore,
-                          self.playbackGeneration == generation,
-                          self.audioAutoQuality, !self.hasSelectedPreferredAudio else { return }
-                    let bestID = tracks.compactMap { track -> (id: String, score: Int)? in
-                        guard let score = NuvioAudioQuality.preferredEnglishScore(track),
-                              let id = track["id"] else { return nil }
-                        return (id, score)
-                    }.max(by: { $0.score < $1.score })?.id
-                    self.hasSelectedPreferredAudio = true
-                    // With no English audio, preserve the source's existing default.
-                    if let bestID {
-                        self.selectAudioTrack(bestID)
-                    }
+                          self.playbackGeneration == generation, self.startupAudioRequest == request,
+                          !self.hasSelectedPreferredAudio else { return }
+                    let selectedTrack = tracks.first(where: {
+                        $0["type"] == "audio" && ["yes", "true", "1"].contains($0["selected"] ?? "")
+                    })
+                    let selectedID = currentID ?? selectedTrack?["id"]
+                    self.applyStartupAudioSelection(tracks: tracks, currentID: selectedID,
+                        core: audioCore, generation: generation, request: request, nativeOnly: nativeOnly)
                 }
             }
+        }
+    }
+
+    private func applyStartupAudioSelection(tracks: [[String: String]], currentID: String?,
+                                            core audioCore: MpvPlayerCore, generation: Int,
+                                            request: Int, nativeOnly: Bool, retry: Int = 0) {
+        guard core === audioCore, playbackGeneration == generation, startupAudioRequest == request,
+              !hasSelectedPreferredAudio, !nativeDolbyRequested, spatialPhase == .off,
+              !isPreparingPlayback, !waitingForFirstFrame, !displayNegotiationPending,
+              !speakerTestInProgress else { return }
+        if audioSettingsBusy || audioTrackChangeBusy || audioMixBusy {
+            // A saved PCM preset may still be applying. Do not queue an automatic
+            // mode change behind an unrelated manual request or fight the filter.
+            if retry < 8 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self, weak audioCore] in
+                    guard let self, let audioCore else { return }
+                    self.applyStartupAudioSelection(tracks: tracks, currentID: currentID,
+                        core: audioCore, generation: generation, request: request,
+                        nativeOnly: nativeOnly, retry: retry + 1)
+                }
+            }
+            return
+        }
+        hasSelectedPreferredAudio = true
+        audioTrackMetadata = Dictionary(tracks.compactMap { item -> (String, [String: String])? in
+            guard item["type"] == "audio", let id = item["id"] else { return nil }
+            return (id, item)
+        }, uniquingKeysWith: { first, _ in first })
+        let preferEnglish = audioAutoQuality && !nativeOnly
+        var bestPCM: String?
+        if preferEnglish {
+            bestPCM = tracks.compactMap { track -> (id: String, score: Int)? in
+                guard let score = NuvioAudioQuality.preferredEnglishScore(track),
+                      let id = track["id"] else { return nil }
+                return (id, score)
+            }.max(by: { $0.score < $1.score })?.id
+        }
+        if autoNativeDolby, let nativeID = NuvioAutoDolbyPolicy.target(
+            tracks: tracks, currentID: currentID, preferEnglish: preferEnglish) {
+            nativeDolbyFallbackTrackID = bestPCM ?? currentID
+            switchDolbyTransport(true, trackID: nativeID, message: "")
+        } else if let bestPCM, bestPCM != currentID {
+            // No compatible track (or the automatic preference is off):
+            // retain the original English/PCM selection behavior.
+            selectAudioTrack(bestPCM)
         }
     }
 
@@ -4941,6 +5029,8 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         stopSpatialAudio(message: "", resumeHeld: false)
         stopSpeakerTest(resume: false)
         nativeDolbyOperation += 1
+        startupAudioRequest += 1
+        nativeDolbyFallbackTrackID = nil
         audioMixRequest += 1
         audioMetadataRequest += 1
         resumeOfferTimeout?.cancel()

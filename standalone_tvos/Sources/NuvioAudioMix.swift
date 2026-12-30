@@ -153,3 +153,67 @@ enum NuvioImmersiveAudio {
         return "auto-safe"
     }
 }
+
+/// Startup selection uses the actual MPV track inventory. Codec is required;
+/// the title can rank compatible tracks but can never make PCM/TrueHD eligible.
+enum NuvioAutoDolbyPolicy {
+    private static func language(_ track: [String: String]) -> String? {
+        let raw = (track["lang"] ?? "").lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        let primary = raw.split(whereSeparator: { $0 == "-" || $0 == "_" }).first.map(String.init) ?? ""
+        if ["en", "eng", "english"].contains(primary) { return "en" }
+        if ["", "und", "unknown", "mul", "zxx"].contains(primary) { return nil }
+        return primary
+    }
+
+    private static func isAlternateNarration(_ track: [String: String]) -> Bool {
+        let title = (track["title"] ?? "").lowercased()
+        return ["commentary", "audio description", "descriptive", "director",
+                "described video"].contains(where: title.contains)
+    }
+
+    private static func isEnglish(_ track: [String: String]) -> Bool {
+        if let lang = language(track) { return lang == "en" }
+        return (track["title"] ?? "").lowercased().contains("english")
+    }
+
+    private static func rank(_ track: [String: String], currentID: String?) -> Int {
+        let label = (track["title"] ?? "") + " " + (track["codec-desc"] ?? "")
+        let channels = max(1, min(8, Int(track["demux-channel-count"] ?? "") ??
+            Int(track["audio-channels"] ?? "") ?? 2))
+        let bitrate = max(0, min(20, (Int(track["demux-bitrate"] ?? "") ?? 0) / 100_000))
+        return (NuvioImmersiveAudio.explicitlyAtmos(label) ? 10_000 : 0)
+            + channels * 100 + bitrate + (track["id"] == currentID ? 1 : 0)
+    }
+
+    static func target(tracks: [[String: String]], currentID: String?,
+                       preferEnglish: Bool) -> String? {
+        let audio = tracks.filter { $0["type"] == "audio" && !($0["id"] ?? "").isEmpty }
+        let current = currentID.flatMap { id in audio.first { $0["id"] == id } }
+        let compatible = audio.filter {
+            NuvioImmersiveAudio.nativeDolbyCodec($0["codec"] ?? "") && !isAlternateNarration($0)
+        }
+        func best(_ candidates: [[String: String]]) -> String? {
+            candidates.max { rank($0, currentID: currentID) < rank($1, currentID: currentID) }?["id"]
+        }
+        if preferEnglish {
+            if let english = best(compatible.filter(isEnglish)) { return english }
+            // Native mode need not change the current language when MPV
+            // already selected an unlabelled DD+ track.
+            if let current, language(current) == nil, !isAlternateNarration(current),
+               NuvioImmersiveAudio.nativeDolbyCodec(current["codec"] ?? "") {
+                return current["id"]
+            }
+            // The original English preference remains more important than
+            // compressed transport when only foreign-language DD+ exists.
+            if audio.contains(where: { isEnglish($0) && !isAlternateNarration($0) }) { return nil }
+        }
+        // Unknown language is safe only for the already selected stream.
+        // Without English selection, never silently switch languages.
+        guard let current else { return nil }
+        if NuvioImmersiveAudio.nativeDolbyCodec(current["codec"] ?? "") {
+            return current["id"]
+        }
+        guard let lang = language(current), !isAlternateNarration(current) else { return nil }
+        return best(compatible.filter { language($0) == lang })
+    }
+}

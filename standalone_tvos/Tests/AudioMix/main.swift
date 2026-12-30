@@ -37,6 +37,45 @@ check(!NuvioImmersiveAudio.nativeDolbyCodec("truehd") && !NuvioImmersiveAudio.na
 check(NuvioImmersiveAudio.nativeOutputVerified(driver: "avfoundation", format: "spdif-eac3"), "native output confirmed")
 check(!NuvioImmersiveAudio.nativeOutputVerified(driver: "audiounit", format: "spdif-eac3"), "requires correct output driver")
 check(!NuvioImmersiveAudio.nativeOutputVerified(driver: "avfoundation", format: "float"), "PCM is not native Dolby")
+// Startup uses the actual track-list codec, not the release title, and
+// retains language preference and the original PCM option when unsupported.
+func audio(_ id: String, _ codec: String, _ language: String = "eng",
+           title: String = "", channels: String = "6") -> [String: String] {
+    ["type": "audio", "id": id, "codec": codec, "lang": language,
+     "title": title, "demux-channel-count": channels]
+}
+let trueHD = audio("1", "truehd", title: "English Atmos", channels: "8")
+let ddPlus = audio("2", "eac3")
+let ddAtmos = audio("3", "eac3", title: "English Dolby Atmos")
+let commentaryDD = audio("4", "eac3", title: "English Atmos director commentary")
+let frenchDD = audio("5", "eac3", "fra", title: "French Atmos")
+let frenchPCM = audio("6", "aac", "fra")
+let ac3 = audio("7", "ac3", title: "Atmos")
+let unknownDD = audio("8", "eac3", "und")
+let unknownPCM = audio("9", "aac", "und")
+let trackList = [trueHD, ddPlus, ddAtmos, commentaryDD, frenchDD, frenchPCM, ac3, unknownDD, unknownPCM]
+check(NuvioAutoDolbyPolicy.target(tracks: trackList, currentID: "1", preferEnglish: true) == "3",
+      "native English Atmos before lossless PCM and commentary")
+check(NuvioAutoDolbyPolicy.target(tracks: [trueHD, ddPlus], currentID: "1", preferEnglish: true) == "2",
+      "English DD+ even without an Atmos label")
+check(NuvioAutoDolbyPolicy.target(tracks: [trueHD, ac3, frenchDD], currentID: "1", preferEnglish: true) == nil,
+      "keep English PCM when DD+ is only available in another language")
+check(NuvioAutoDolbyPolicy.target(tracks: trackList, currentID: "6", preferEnglish: false) == "5",
+      "same-language DD+ with best-English disabled")
+check(NuvioAutoDolbyPolicy.target(tracks: [frenchPCM, ddPlus], currentID: "6", preferEnglish: false) == nil,
+      "don't change languages for transport")
+check(NuvioAutoDolbyPolicy.target(tracks: [unknownDD, unknownPCM], currentID: "8", preferEnglish: false) == "8",
+      "apply native to an already selected unlabelled DD+ track")
+check(NuvioAutoDolbyPolicy.target(tracks: [unknownDD, trueHD], currentID: "8", preferEnglish: true) == "8",
+      "already-selected unlabelled DD+ can use native without switching language")
+check(NuvioAutoDolbyPolicy.target(tracks: [unknownDD, unknownPCM], currentID: "9", preferEnglish: false) == nil,
+      "don't guess the language of another track")
+check(NuvioAutoDolbyPolicy.target(tracks: [trueHD, ac3], currentID: "1", preferEnglish: true) == nil,
+      "TrueHD and AC3 alone cannot enable native DD+")
+check(NuvioAutoDolbyPolicy.target(tracks: [trueHD, commentaryDD], currentID: "1", preferEnglish: true) == nil,
+      "no automatic switch to commentary")
+check(NuvioAutoDolbyPolicy.target(tracks: [], currentID: nil, preferEnglish: true) == nil,
+      "unavailable track list does not request native mode")
 for channels in [6, 8] {
     let selected = 2
     let data = NuvioSpeakerTest.wav(channels: channels, selected: selected)!

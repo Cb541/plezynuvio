@@ -155,7 +155,7 @@ enum NuvioImmersiveAudio {
 }
 
 /// Startup selection uses the actual MPV track inventory. Codec is required;
-/// the title can rank compatible tracks but can never make PCM/TrueHD eligible.
+/// titles can rank compatible tracks but can never substitute for a real codec.
 enum NuvioAutoDolbyPolicy {
     private static func language(_ track: [String: String]) -> String? {
         let raw = (track["lang"] ?? "").lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
@@ -185,34 +185,55 @@ enum NuvioAutoDolbyPolicy {
             + channels * 100 + bitrate + (track["id"] == currentID ? 1 : 0)
     }
 
+    struct Choices: Equatable {
+        let trueHD: String?
+        let nativeDDPlus: String?
+    }
+
+    /// One ordered plan per playback. The caller decides whether tvOS, the
+    /// URL and the container can support the experimental TrueHD renderer.
+    static func choices(tracks: [[String: String]], currentID: String?,
+                        preferEnglish: Bool, tryTrueHD: Bool, tryNative: Bool) -> Choices {
+        let spatial = tryTrueHD ? choose(tracks: tracks, currentID: currentID,
+            preferEnglish: preferEnglish, eligible: { track in
+                let codec = (track["codec"] ?? "").lowercased()
+                    .replacingOccurrences(of: "-", with: "").replacingOccurrences(of: " ", with: "")
+                guard codec == "truehd" || codec == "dolbytruehd" else { return false }
+                // The pinned TrueHD bridge currently matches 48 kHz tracks.
+                if let rate = Int(track["demux-samplerate"] ?? ""), rate > 0 { return rate == 48000 }
+                return true
+            }) : nil
+        let native = tryNative ? target(tracks: tracks, currentID: currentID,
+                                        preferEnglish: preferEnglish) : nil
+        return Choices(trueHD: spatial, nativeDDPlus: native)
+    }
+
     static func target(tracks: [[String: String]], currentID: String?,
                        preferEnglish: Bool) -> String? {
+        choose(tracks: tracks, currentID: currentID, preferEnglish: preferEnglish,
+               eligible: { NuvioImmersiveAudio.nativeDolbyCodec($0["codec"] ?? "") })
+    }
+
+    private static func choose(tracks: [[String: String]], currentID: String?,
+                               preferEnglish: Bool,
+                               eligible: ([String: String]) -> Bool) -> String? {
         let audio = tracks.filter { $0["type"] == "audio" && !($0["id"] ?? "").isEmpty }
         let current = currentID.flatMap { id in audio.first { $0["id"] == id } }
-        let compatible = audio.filter {
-            NuvioImmersiveAudio.nativeDolbyCodec($0["codec"] ?? "") && !isAlternateNarration($0)
-        }
+        let compatible = audio.filter { eligible($0) && !isAlternateNarration($0) }
         func best(_ candidates: [[String: String]]) -> String? {
             candidates.max { rank($0, currentID: currentID) < rank($1, currentID: currentID) }?["id"]
         }
         if preferEnglish {
             if let english = best(compatible.filter(isEnglish)) { return english }
-            // Native mode need not change the current language when MPV
-            // already selected an unlabelled DD+ track.
-            if let current, language(current) == nil, !isAlternateNarration(current),
-               NuvioImmersiveAudio.nativeDolbyCodec(current["codec"] ?? "") {
+            // Do not change language solely for a codec when MPV already
+            // selected a compatible unlabelled track.
+            if let current, language(current) == nil, !isAlternateNarration(current), eligible(current) {
                 return current["id"]
             }
-            // The original English preference remains more important than
-            // compressed transport when only foreign-language DD+ exists.
             if audio.contains(where: { isEnglish($0) && !isAlternateNarration($0) }) { return nil }
         }
-        // Unknown language is safe only for the already selected stream.
-        // Without English selection, never silently switch languages.
         guard let current else { return nil }
-        if NuvioImmersiveAudio.nativeDolbyCodec(current["codec"] ?? "") {
-            return current["id"]
-        }
+        if eligible(current) { return current["id"] }
         guard let lang = language(current), !isAlternateNarration(current) else { return nil }
         return best(compatible.filter { language($0) == lang })
     }

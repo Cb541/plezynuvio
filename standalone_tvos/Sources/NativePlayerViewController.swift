@@ -297,6 +297,16 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
     private var audioOutput = NuvioAudioOutput.system
     private var audioAutoQuality = true
     private var autoNativeDolby = true
+    private var autoTrueHDAtmos = true
+    private struct AutomaticSpatialAttempt {
+        let generation: Int
+        let request: Int
+        let trueHDTrackID: String
+        let nativeTrackID: String?
+        let pcmTrackID: String?
+        var activated = false
+    }
+    private var automaticSpatialAttempt: AutomaticSpatialAttempt?
     private var startupAudioRequest = 0
     /// Set only by automatic negotiation; restore normal PCM selection on failure.
     private var nativeDolbyFallbackTrackID: String?
@@ -972,6 +982,8 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         audioOutput = NuvioAudioOutput(rawValue: UserDefaults.standard.integer(forKey: "Nuvio.AudioOutput")) ?? .system
         audioAutoQuality = UserDefaults.standard.object(forKey: "Nuvio.AutoAudioQuality") as? Bool ?? true
         autoNativeDolby = UserDefaults.standard.object(forKey: "Nuvio.AutoNativeDolby") as? Bool ?? true
+        autoTrueHDAtmos = UserDefaults.standard.object(forKey: "Nuvio.AutoTrueHDAtmos") as? Bool ?? true
+        automaticSpatialAttempt = nil
         startupAudioRequest += 1
         nativeDolbyFallbackTrackID = nil
         audioDelayMs = 0
@@ -3271,6 +3283,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         if toolPanel == .audio {
             hasSelectedPreferredAudio = true
             nativeDolbyFallbackTrackID = nil
+            automaticSpatialAttempt = nil
             selectAudioTrack(choice.id)
             // Stay in the track page so the new checkmark and status are visible.
             return
@@ -3343,6 +3356,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
             return [setting("back", "‹ Audio"),
                     setting("output", "PCM channel layout", audioOutput.title),
                     setting("quality", "Best English audio", audioAutoQuality ? "On" : "Off"),
+                    setting("autospatial", "Auto TrueHD Atmos (Beta)", autoTrueHDAtmos ? "On" : "Off"),
                     setting("autonative", "Auto Native Dolby (DD+)", autoNativeDolby ? "On" : "Off"),
                     setting("delay", "Audio delay", "\(audioDelayMs) ms")]
         case .mix:
@@ -3450,6 +3464,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         if id == "setting-spatial" {
             hasSelectedPreferredAudio = true
             nativeDolbyFallbackTrackID = nil
+            automaticSpatialAttempt = nil
             requestSpatialAudio(selected ? spatialPhase == .off : direction > 0)
             return
         }
@@ -3458,6 +3473,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
             // automatic preference is separate and applies to the next title.
             hasSelectedPreferredAudio = true
             nativeDolbyFallbackTrackID = nil
+            automaticSpatialAttempt = nil
             requestNativeDolby(selected ? !nativeDolbyRequested : direction > 0)
             return
         }
@@ -3499,6 +3515,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         case "setting-output":
             hasSelectedPreferredAudio = true
             nativeDolbyFallbackTrackID = nil
+            automaticSpatialAttempt = nil
             if spatialPhase != .off { stopSpatialAudio(message: "Using decoded PCM for channel layout changes.") }
             let previous = audioOutput
             let count = NuvioAudioOutput.allCases.count
@@ -3534,12 +3551,18 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         case "setting-quality":
             audioAutoQuality = selected ? !audioAutoQuality : direction > 0
             UserDefaults.standard.set(audioAutoQuality, forKey: "Nuvio.AutoAudioQuality")
+        case "setting-autospatial":
+            autoTrueHDAtmos = selected ? !autoTrueHDAtmos : direction > 0
+            UserDefaults.standard.set(autoTrueHDAtmos, forKey: "Nuvio.AutoTrueHDAtmos")
+            // The startup preference applies to the next video. The manual
+            // TrueHD switch remains authoritative for the current one.
         case "setting-autonative":
             autoNativeDolby = selected ? !autoNativeDolby : direction > 0
             UserDefaults.standard.set(autoNativeDolby, forKey: "Nuvio.AutoNativeDolby")
             // Enabling explicitly can try the current video, but respect its
             // selected language and do not repeat the automatic English choice.
             if autoNativeDolby && !nativeDolbyRequested && spatialPhase == .off {
+                automaticSpatialAttempt = nil
                 hasSelectedPreferredAudio = false
                 scheduleStartupAudioSelection(nativeOnly: true)
             }
@@ -3576,6 +3599,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
     private func saveMixAndApply() {
         hasSelectedPreferredAudio = true
         nativeDolbyFallbackTrackID = nil
+        automaticSpatialAttempt = nil
         customMix.saveCustom()
         UserDefaults.standard.set(audioPreset.rawValue, forKey: "Nuvio.AudioPreset")
         if spatialPhase != .off { stopSpatialAudio(message: "Using decoded PCM for sound presets.") }
@@ -3623,17 +3647,18 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
             } else if self.audioMixRequest != request { self.applyAudioMix() }
         }
     }
-    private func selectAudioTrack(_ id: String) {
-        guard let core else { return }
+    private func selectAudioTrack(_ id: String, completion: ((Bool) -> Void)? = nil) {
+        guard let core else { completion?(false); return }
         if spatialPhase != .off { stopSpatialAudio(message: "Audio track changed; returned to PCM.") }
         // Serialize audio filter updates and track selection. A pan graph
         // authored for a 7.1 source must never leak into a stereo track.
         if audioMixBusy || audioTrackChangeBusy || audioSettingsBusy {
-            pendingAudioTrackID = id
+            if let completion { completion(false) } else { pendingAudioTrackID = id }
             return
         }
         if nativeDolbyRequested, let codec = audioTrackMetadata[id]?["codec"],
            !NuvioImmersiveAudio.nativeDolbyCodec(codec) {
+            if let completion { completion(false); return }
             pendingAudioTrackID = id
             requestNativeDolby(false)
             return
@@ -3652,6 +3677,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
                 self.scheduleAudioMetadata()
                 self.refreshAudioSettingsRows()
                 self.drainAudioChanges()
+                completion?(false)
                 return
             }
             self.activeAudioFilter = ""
@@ -3663,6 +3689,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
                     self.scheduleAudioMetadata()
                     self.refreshAudioSettingsRows()
                     self.drainAudioChanges()
+                    completion?(false)
                     return
                 }
                 self.audioTrackChoices = self.audioTrackChoices.map {
@@ -3678,6 +3705,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
                 }
                 self.refreshAudioSettingsRows()
                 self.drainAudioChanges()
+                completion?(true)
             }
         }
     }
@@ -3800,22 +3828,28 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
     // TrueHD spatial output is intentionally separate from the compressed DD+
     // transport. The normal MPV PCM path remains alive as a silent clock and
     // fallback. The beta only takes over the sound after its queue is ready.
-    private func requestSpatialAudio(_ enabled: Bool) {
+    private func requestSpatialAudio(_ enabled: Bool, automatic: Bool = false) {
         if !enabled {
             stopSpatialAudio(message: "Returned to decoded PCM.")
             return
         }
         guard spatialPhase == .off else { return }
         guard #available(tvOS 26.0, *) else {
-            audioSettingsMessage = "TrueHD spatial audio requires tvOS 26 or newer."
-            refreshAudioSettingsRows()
+            if automatic { failSpatialAudio(message: "TrueHD spatial audio requires tvOS 26 or newer.") }
+            else {
+                audioSettingsMessage = "TrueHD spatial audio requires tvOS 26 or newer."
+                refreshAudioSettingsRows()
+            }
             return
         }
         guard let core, let url = link?.url, !isPreparingPlayback, !waitingForFirstFrame,
               !displayNegotiationPending, !audioSettingsBusy, !audioTrackChangeBusy, !audioMixBusy,
               !nativeDolbyRequested else {
-            audioSettingsMessage = "Start playback and turn off Native Dolby (DD+) before enabling TrueHD spatial."
-            refreshAudioSettingsRows()
+            if automatic { failSpatialAudio(message: "TrueHD could not start.") }
+            else {
+                audioSettingsMessage = "Start playback and turn off Native Dolby (DD+) before enabling TrueHD spatial."
+                refreshAudioSettingsRows()
+            }
             return
         }
         stopSpeakerTest(resume: true)
@@ -3843,18 +3877,19 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in
             guard let self, self.spatialOperation == operation, self.spatialSession == nil,
                   self.spatialPhase == .preparing else { return }
-            self.stopSpatialAudio(message: "Could not read audio track; using PCM.")
+            self.failSpatialAudio(message: "Could not read audio track; using PCM.")
         }
         group.notify(queue: .main) { [weak self, weak core] in
             guard let self, let core, self.core === core, self.spatialOperation == operation else { return }
             let codec = values["codec"] ?? values["codecName"] ?? self.audioProperties["codec"] ?? ""
             guard let id = values["id"] ?? values["aid"], UInt64(id) != nil,
-                  NuvioSpatialAudioPolicy.trueHD(codec) else {
-                self.stopSpatialAudio(message: "Choose a TrueHD audio track first.")
+                  NuvioSpatialAudioPolicy.trueHD(codec),
+                  !automatic || self.automaticSpatialAttempt?.trueHDTrackID == id else {
+                self.failSpatialAudio(message: "Choose a TrueHD audio track first.")
                 return
             }
             guard ["no", "false", "0"].contains((values["mute"] ?? "").lowercased()) else {
-                self.stopSpatialAudio(message: "Unmute the player before enabling spatial audio.")
+                self.failSpatialAudio(message: "Unmute the player before enabling spatial audio.")
                 return
             }
             self.spatialTrackID = id
@@ -3874,7 +3909,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
                         self.deferSpatialPreparationForSeek()
                         return
                     }
-                    self.stopSpatialAudio(message: reason + " Using PCM.")
+                    self.failSpatialAudio(message: reason + " Using PCM.")
                 })
             self.prepareSpatialAtCurrentPosition()
         }
@@ -3925,11 +3960,12 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         let operation = spatialOperation
         spatialPreparationID += 1
         let preparationID = spatialPreparationID
-        DispatchQueue.main.asyncAfter(deadline: .now() + 32) { [weak self, weak core] in
+        let timeout: TimeInterval = automaticSpatialAttempt?.activated == false ? 18 : 32
+        DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { [weak self, weak core] in
             guard let self, let core, self.core === core, self.spatialOperation == operation,
                   self.spatialPreparationID == preparationID, self.spatialHolding,
                   !self.spatialSeekRecovery.pending else { return }
-            self.stopSpatialAudio(message: "Spatial audio timed out; using PCM.")
+            self.failSpatialAudio(message: "Spatial audio timed out; using PCM.")
         }
         core.setPropertyAsync("pause", value: "yes") { [weak self, weak core] result in
             guard let self, let core, self.core === core, self.spatialOperation == operation,
@@ -3940,7 +3976,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
                 return
             }
             if case .failure = result {
-                self.stopSpatialAudio(message: "Could not pause video for spatial synchronization.")
+                self.failSpatialAudio(message: "Could not pause video for spatial synchronization.")
                 return
             }
             let position = NuvioSpatialAudioPolicy.presentationTime(video: core.timePos, delayMs: self.audioDelayMs)
@@ -3969,6 +4005,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
             self.spatialHolding = false
             self.spatialResumeAfterHold = false
             self.spatialPhase = .active
+            self.automaticSpatialAttempt?.activated = true
             self.audioSettingsMessage = ""
             if resume {
                 core.setProperty("pause", value: "no")
@@ -3989,7 +4026,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
                   self.spatialOperation == operation, self.spatialPreparationID == preparationID,
                   !self.spatialSeekRecovery.pending else { return }
             if case .success = result { finish() }
-            else { self.stopSpatialAudio(message: "Could not isolate spatial audio; using PCM.") }
+            else { self.failSpatialAudio(message: "Could not isolate spatial audio; using PCM.") }
         }
     }
 
@@ -3997,7 +4034,8 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         stopSpatialAudio(message: "Spatial audio stopped when the app left the foreground.")
     }
 
-    private func stopSpatialAudio(message: String, resumeHeld: Bool = true) {
+    private func stopSpatialAudio(message: String, resumeHeld: Bool = true, restorePCM: Bool = true) {
+        automaticSpatialAttempt = nil
         guard spatialPhase != .off || spatialSession != nil || spatialMuteInstalled else { return }
         let resume = resumeHeld && spatialHolding && spatialResumeAfterHold
         spatialOperation += 1
@@ -4019,9 +4057,52 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         }
         audioSettingsMessage = message
         refreshAudioSettingsRows()
-        if resumeHeld {
+        if resumeHeld && restorePCM {
             scheduleAudioMetadata()
             applyAudioMix()
+        }
+    }
+
+    private func failSpatialAudio(message: String) {
+        let plan = automaticSpatialAttempt
+        stopSpatialAudio(message: message, restorePCM: plan == nil)
+        guard let plan, plan.generation == playbackGeneration,
+              plan.request == startupAudioRequest, core != nil else { return }
+        automaticSpatialAttempt = plan
+        continueAutomaticSpatialFallback(plan)
+    }
+
+    private func continueAutomaticSpatialFallback(_ plan: AutomaticSpatialAttempt, retry: Int = 0) {
+        guard automaticSpatialAttempt?.request == plan.request,
+              plan.generation == playbackGeneration, plan.request == startupAudioRequest,
+              spatialPhase == .off, !nativeDolbyRequested, core != nil else { return }
+        if audioSettingsBusy || audioTrackChangeBusy || audioMixBusy {
+            if retry < 12 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                    self?.continueAutomaticSpatialFallback(plan, retry: retry + 1)
+                }
+            } else {
+                automaticSpatialAttempt = nil
+                scheduleAudioMetadata()
+                applyAudioMix()
+            }
+            return
+        }
+        // Consume the plan before selecting another mode. An unsuccessful
+        // DD+ negotiation uses the existing PCM recovery, never retries TrueHD.
+        automaticSpatialAttempt = nil
+        if autoNativeDolby, let nativeID = plan.nativeTrackID {
+            nativeDolbyFallbackTrackID = plan.pcmTrackID
+            audioSettingsMessage = "TrueHD Atmos unavailable; trying Native Dolby (DD+)"
+            refreshAudioSettingsRows()
+            switchDolbyTransport(true, trackID: nativeID, message: "")
+        } else {
+            if let pcmID = plan.pcmTrackID, pcmID != plan.trueHDTrackID {
+                selectAudioTrack(pcmID)
+            } else {
+                scheduleAudioMetadata()
+                applyAudioMix()
+            }
         }
     }
 
@@ -4249,7 +4330,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
     // The automatic Dolby attempt and English-quality selection share one inventory
     // so neither can undo the other. A manual audio choice cancels pending startup work.
     private func scheduleStartupAudioSelection(nativeOnly: Bool = false, attempt: Int = 0) {
-        guard (autoNativeDolby || (!nativeOnly && audioAutoQuality)), !hasSelectedPreferredAudio,
+        guard (autoNativeDolby || (!nativeOnly && (audioAutoQuality || autoTrueHDAtmos))), !hasSelectedPreferredAudio,
               !nativeDolbyRequested, spatialPhase == .off, let audioCore = core else { return }
         startupAudioRequest += 1
         let request = startupAudioRequest
@@ -4268,10 +4349,22 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
                     return
                 }
                 let keys = ["type", "id", "lang", "title", "codec", "codec-desc", "selected",
-                            "audio-channels", "demux-channel-count", "demux-channels", "demux-bitrate"]
+                            "audio-channels", "demux-channel-count", "demux-channels", "demux-bitrate", "demux-samplerate"]
                 var tracks = Array(repeating: [String: String](), count: count)
                 var currentID: String?
+                var container: String?
+                var seekable: String?
                 let group = DispatchGroup()
+                group.enter()
+                audioCore.getPropertyAsync("file-format") { result in
+                    container = try? result.get()
+                    group.leave()
+                }
+                group.enter()
+                audioCore.getPropertyAsync("seekable") { result in
+                    seekable = try? result.get()
+                    group.leave()
+                }
                 group.enter()
                 audioCore.getPropertyAsync("current-tracks/audio/id") { result in
                     currentID = try? result.get()
@@ -4297,13 +4390,15 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
                     })
                     let selectedID = currentID ?? selectedTrack?["id"]
                     self.applyStartupAudioSelection(tracks: tracks, currentID: selectedID,
-                        core: audioCore, generation: generation, request: request, nativeOnly: nativeOnly)
+                        container: container, seekable: seekable, core: audioCore, generation: generation,
+                        request: request, nativeOnly: nativeOnly)
                 }
             }
         }
     }
 
     private func applyStartupAudioSelection(tracks: [[String: String]], currentID: String?,
+                                            container: String?, seekable: String?,
                                             core audioCore: MpvPlayerCore, generation: Int,
                                             request: Int, nativeOnly: Bool, retry: Int = 0) {
         guard core === audioCore, playbackGeneration == generation, startupAudioRequest == request,
@@ -4317,8 +4412,8 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self, weak audioCore] in
                     guard let self, let audioCore else { return }
                     self.applyStartupAudioSelection(tracks: tracks, currentID: currentID,
-                        core: audioCore, generation: generation, request: request,
-                        nativeOnly: nativeOnly, retry: retry + 1)
+                        container: container, seekable: seekable, core: audioCore, generation: generation,
+                        request: request, nativeOnly: nativeOnly, retry: retry + 1)
                 }
             }
             return
@@ -4337,8 +4432,37 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
                 return (id, score)
             }.max(by: { $0.score < $1.score })?.id
         }
-        if autoNativeDolby, let nativeID = NuvioAutoDolbyPolicy.target(
-            tracks: tracks, currentID: currentID, preferEnglish: preferEnglish) {
+        let canTrySpatial: Bool
+        if #available(tvOS 26.0, *), let url = link?.url, autoTrueHDAtmos, !nativeOnly {
+            let format = (container ?? "").lowercased()
+            let mkv = format.contains("matroska") || format == "mkv" ||
+                (format.isEmpty && url.pathExtension.lowercased() == "mkv")
+            canTrySpatial = mkv && ["http", "https"].contains(url.scheme?.lowercased() ?? "") &&
+                !["no", "false", "0"].contains((seekable ?? "").lowercased())
+        } else { canTrySpatial = false }
+        let choices = NuvioAutoDolbyPolicy.choices(tracks: tracks, currentID: currentID,
+            preferEnglish: preferEnglish, tryTrueHD: canTrySpatial, tryNative: autoNativeDolby)
+        if let trueHDID = choices.trueHD {
+            let plan = AutomaticSpatialAttempt(generation: generation, request: request,
+                trueHDTrackID: trueHDID, nativeTrackID: choices.nativeDDPlus, pcmTrackID: bestPCM ?? currentID)
+            automaticSpatialAttempt = plan
+            audioSettingsMessage = "Trying TrueHD Atmos (Beta)…"
+            refreshAudioSettingsRows()
+            let startSpatial: (Bool) -> Void = { [weak self, weak audioCore] accepted in
+                guard let self, let audioCore, self.core === audioCore,
+                      self.playbackGeneration == generation, self.startupAudioRequest == request,
+                      self.automaticSpatialAttempt?.request == request else { return }
+                if accepted { self.requestSpatialAudio(true, automatic: true) }
+                else { self.failSpatialAudio(message: "TrueHD audio track could not be selected.") }
+            }
+            if trueHDID == currentID { startSpatial(true) }
+            else {
+                selectAudioTrack(trueHDID) { accepted in
+                    guard accepted else { startSpatial(false); return }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { startSpatial(true) }
+                }
+            }
+        } else if let nativeID = choices.nativeDDPlus {
             nativeDolbyFallbackTrackID = bestPCM ?? currentID
             switchDolbyTransport(true, trackID: nativeID, message: "")
         } else if let bestPCM, bestPCM != currentID {

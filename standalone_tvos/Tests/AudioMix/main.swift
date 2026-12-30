@@ -76,6 +76,34 @@ check(NuvioAutoDolbyPolicy.target(tracks: [trueHD, commentaryDD], currentID: "1"
       "no automatic switch to commentary")
 check(NuvioAutoDolbyPolicy.target(tracks: [], currentID: nil, preferEnglish: true) == nil,
       "unavailable track list does not request native mode")
+// The automatic plan retains separate eligible candidates, so a failure
+// in TrueHD can fall through to native E-AC-3 without another track scan.
+let plainTrueHD = audio("10", "truehd", channels: "8")
+let frenchTrueHD = audio("11", "truehd", "fra", title: "French TrueHD Atmos")
+let commentaryTrueHD = audio("12", "truehd", title: "English Atmos director commentary")
+let trueHD96 = audio("13", "truehd", title: "English TrueHD Atmos").merging(
+    ["demux-samplerate": "96000"]) { _, new in new }
+let orderedAtmos = [plainTrueHD, trueHD, ddAtmos, frenchTrueHD, commentaryTrueHD, trueHD96]
+let preferredAtmos = NuvioAutoDolbyPolicy.choices(tracks: orderedAtmos, currentID: "3",
+    preferEnglish: true, tryTrueHD: true, tryNative: true)
+check(preferredAtmos.trueHD == "1" && preferredAtmos.nativeDDPlus == "3",
+      "prefer true Atmos-labelled TrueHD then native DD+")
+let skippedSpatial = NuvioAutoDolbyPolicy.choices(tracks: orderedAtmos, currentID: "3",
+    preferEnglish: true, tryTrueHD: false, tryNative: true)
+check(skippedSpatial.trueHD == nil && skippedSpatial.nativeDDPlus == "3",
+      "ineligible container or disabled experimental mode skips TrueHD")
+let noNative = NuvioAutoDolbyPolicy.choices(tracks: orderedAtmos, currentID: "3",
+    preferEnglish: true, tryTrueHD: true, tryNative: false)
+check(noNative.trueHD == "1" && noNative.nativeDDPlus == nil, "native fallback preference respected")
+let highRateOnly = NuvioAutoDolbyPolicy.choices(tracks: [trueHD96, ddAtmos], currentID: "13",
+    preferEnglish: true, tryTrueHD: true, tryNative: true)
+check(highRateOnly.trueHD == nil && highRateOnly.nativeDDPlus == "3", "skip incompatible TrueHD sample rate")
+let wrongLanguage = NuvioAutoDolbyPolicy.choices(tracks: [frenchTrueHD, ddAtmos], currentID: "3",
+    preferEnglish: true, tryTrueHD: true, tryNative: true)
+check(wrongLanguage.trueHD == nil && wrongLanguage.nativeDDPlus == "3", "don't choose foreign TrueHD over English DD+")
+let noAtmos = NuvioAutoDolbyPolicy.choices(tracks: [ac3, frenchPCM], currentID: "7",
+    preferEnglish: true, tryTrueHD: true, tryNative: true)
+check(noAtmos.trueHD == nil && noAtmos.nativeDDPlus == nil, "neither eligible: normal PCM")
 for channels in [6, 8] {
     let selected = 2
     let data = NuvioSpeakerTest.wav(channels: channels, selected: selected)!

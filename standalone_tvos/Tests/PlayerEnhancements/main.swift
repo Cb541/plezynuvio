@@ -29,13 +29,16 @@ require(!NuvioClarity.permits(gamma: "bt.1886", hdr: false, dolbyVision: true, w
 require(!NuvioClarity.permits(gamma: "pq", hdr: true, dolbyVision: false, width: 3840, height: 2160), "HDR protected")
 require(!NuvioClarity.permits(gamma: "", hdr: false, dolbyVision: false, width: 1920, height: 1080), "unknown transfer protected")
 require(NuvioClarity.upscale.filters(width: 1920, height: 1080).contains("scale=2560:1440:flags=lanczos"), "bounded upscale")
-require(!NuvioClarity.upscale.filters(width: 3840, height: 2160).contains { $0.hasPrefix("scale") }, "no 4K extra scale")
+require(NuvioClarity.upscale.filters(width: 3840, height: 2160).last == "scale=3840:2160:flags=lanczos", "4K preserves final resolution")
+for mode in [NuvioClarity.clean, .detail, .upscale] {
+    let filters = mode.filters(width: 1920, height: 1080)
+    require(filters.count == 2 && filters.allSatisfy { $0.hasPrefix("scale=") }, "only pinned FFmpeg filters")
+}
+require(NuvioClarity.clean.filters(width: 1920, height: 1080).last == "scale=1920:1080:flags=bicubic", "cleanup keeps resolution")
 require(NuvioClarity.off.filters(width: 1920, height: 1080).isEmpty, "off is untouched")
 let lossless = ["type": "audio", "id": "1", "lang": "eng", "codec": "truehd", "demux-channel-count": "8"]
 let stereo = ["type": "audio", "id": "2", "lang": "en", "codec": "aac", "demux-channel-count": "2"]
 let commentary = ["type": "audio", "id": "3", "lang": "eng", "title": "Director commentary", "codec": "truehd", "demux-channel-count": "8"]
 require(NuvioAudioQuality.preferredEnglishScore(lossless)! > NuvioAudioQuality.preferredEnglishScore(stereo)!, "prefer original surround")
 require(NuvioAudioQuality.preferredEnglishScore(commentary) == nil, "avoid commentary")
-require(NuvioAudioQuality.filter(dialogue: false, quiet: false).isEmpty, "default untouched audio")
-require(NuvioAudioQuality.filter(dialogue: true, quiet: true).contains("acompressor"), "optional effects")
 print("Player enhancement tests passed")

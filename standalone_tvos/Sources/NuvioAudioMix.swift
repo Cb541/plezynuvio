@@ -15,10 +15,10 @@ enum NuvioAudioPreset: Int, Codable, CaseIterable {
     func mix(custom: NuvioAudioMix) -> NuvioAudioMix {
         switch self {
         case .original: return NuvioAudioMix()
-        case .cinema: return NuvioAudioMix(center: 1, surround: 1)
-        case .dialogue: return NuvioAudioMix(center: 3, presence: true)
+        case .cinema: return NuvioAudioMix(center: 1, surround: 2, bands: [0, 1, 1, 0, 0, 0, 0, 0, 1, 0])
+        case .dialogue: return NuvioAudioMix(center: 3, presence: true, bands: [-2, -1, 0, 0, 0, 0, 1, 1, 0, 0])
         case .music: return NuvioAudioMix(bands: [1, 1, 0, 0, 0, 0, 0, 0, 1, 1])
-        case .night: return NuvioAudioMix(center: 1, compression: true, leveling: true)
+        case .night: return NuvioAudioMix(center: 2, presence: true, compression: true, leveling: true, bands: [-2, -2, -1, 0, 0, 0, 0, 0, 0, 0])
         case .custom: return custom
         }
     }
@@ -84,9 +84,9 @@ struct NuvioAudioMix: Codable, Equatable {
     }
 
     /// MPV/FFmpeg processing works on decoded PCM, never native Atmos.
-    /// A little headroom and a non-level-boosting limiter protect peaks
+    /// Conservative shared headroom protects peaks
     /// when positive gains are requested. A completely neutral mix is empty.
-    func filter(layout rawLayout: String) -> String {
+    func filter(layout rawLayout: String, sampleRate: Int = 48000, includeLeveling: Bool = true) -> String {
         let mix = sanitized()
         var graph: [String] = []
         var headroom = 0
@@ -102,44 +102,50 @@ struct NuvioAudioMix: Codable, Equatable {
                 graph.append("pan=\(map.layout)|" + terms.joined(separator: "|"))
             }
         }
-        for (frequency, db) in zip(Self.frequencies, mix.bands) where db != 0 {
+        for (frequency, db) in zip(Self.frequencies, mix.bands) where db != 0 && frequency < sampleRate / 2 {
             graph.append("equalizer=f=\(frequency):t=o:w=1:g=\(db)")
         }
-        headroom += max(0, mix.bands.max() ?? 0)
+        // Conservative shared headroom, never an independent channel limiter.
+        headroom += mix.bands.reduce(0) { $0 + max(0, $1) }
         if mix.presence {
             graph.append("equalizer=f=2200:t=o:w=2:g=2")
             headroom += 2
         }
-        if mix.compression {
-            graph.append("acompressor=threshold=0.125:ratio=2.5:attack=20:release=250:makeup=1")
-        }
-        if mix.leveling {
-            // Linked gain across all channels; no independent surround pumping.
-            graph.append("dynaudnorm=f=250:g=5:p=0.9:m=2:n=1")
-        }
-        if headroom > 0 {
-            graph.insert("volume=-\(headroom)dB", at: 0)
-            graph.append("alimiter=limit=0.95:attack=5:release=50:level=false:latency=true")
+        if headroom > 0 { graph.insert("volume=-\(headroom)dB", at: 0) }
+        // The exact Apple FFmpeg allowlist includes loudnorm and aresample,
+        // but excludes acompressor, dynaudnorm and alimiter. Use linked EBU
+        // loudness normalization here; tighter range is the Night setting.
+        if includeLeveling && (mix.leveling || mix.compression) {
+            let lra = mix.compression ? 5 : 11
+            graph.append("loudnorm=I=-18:LRA=\(lra):TP=-2:linear=false")
+            let rate = (32000...192000).contains(sampleRate) ? sampleRate : 48000
+            graph.append("aresample=\(rate)")
         }
         return graph.isEmpty ? "" : "@nuvio-audio:lavfi=[\(graph.joined(separator: ","))]"
     }
 }
 
 enum NuvioImmersiveAudio {
-    /// Codec alone does not prove object metadata. Err toward preserving
-    /// possible immersive formats, and use separate native playback to test.
+    /// Codec alone does not prove Atmos object metadata.
     static func hint(codec: String, title: String, profile: String = "") -> Bool {
         let value = (codec + " " + title + " " + profile).lowercased()
         return ["atmos", "joc", "truehd", "true hd", "eac3", "e-ac-3",
                 "ec-3", "dolby digital plus", "dts:x", "dtsx", "dts-hd", "dts"].contains(where: value.contains)
     }
+    static func nativeDolbyCodec(_ codec: String) -> Bool {
+        let normalized = codec.lowercased().replacingOccurrences(of: "-", with: "")
+            .replacingOccurrences(of: " ", with: "")
+        return normalized.contains("eac3") || normalized.contains("ec3") ||
+            normalized.contains("dolbydigitalplus")
+    }
+    static func nativeOutputVerified(driver: String, format: String) -> Bool {
+        let f = format.lowercased()
+        return driver.lowercased() == "avfoundation" && f.contains("spdif") &&
+            nativeDolbyCodec(f)
+    }
     static func explicitlyAtmos(_ title: String) -> Bool {
         let value = title.lowercased()
         return value.contains("atmos") || value.contains("joc")
-    }
-    static func nativeContainerCandidate(_ url: URL) -> Bool {
-        // A signed URL may be extensionless; AVFoundation still probes it.
-        !["mkv", "avi", "webm", "iso", "wmv", "flv"].contains(url.pathExtension.lowercased())
     }
     static func adaptiveLayout(maxChannels: Int) -> String {
         if maxChannels >= 8 { return "mono,stereo,5.1,7.1" }

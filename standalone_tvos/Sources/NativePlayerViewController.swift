@@ -299,7 +299,12 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
     private var audioDelayMs = 0
     private var audioPreset = NuvioAudioPreset.original
     private var customMix = NuvioAudioMix()
-    private var protectImmersiveAudio = true
+    private var nativeDolbyRequested = false
+    private var nativeDolbyVerified = false
+    private var nativeDolbyOperation = 0
+    private var pendingNativeMode: Bool?
+    private var audioFilterVerified = false
+    private var audioTrackMetadata: [String: [String: String]] = [:]
     private var audioSourceKnown = false
     private var immersiveSourcePossible = false
     private var audioSourceLayout = ""
@@ -313,17 +318,13 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
     private var audioMixFailed = false
     private var audioRouteObserver: NSObjectProtocol?
     private var lastAdaptiveLayout = ""
-    private enum AudioPage { case main, mix, equalizer, diagnostics, speakerTest }
+    private enum AudioPage { case main, tracks, presets, mix, equalizer, output, diagnostics, speakerTest }
     private var audioPage: AudioPage = .main
     private var speakerTestChannels = 6
     private var speakerTestPlayer: AVAudioPlayer?
     private var speakerTestWasPlaying = false
     private var speakerTestInProgress = false
     private var speakerTestGeneration = 0
-    private var nativeAudioSession: NuvioNativeAudioPlayback?
-    private var nativeReplacement: NativeStreamLink?
-    private var nativeFallbackPosition: Double?
-    private var automaticNativeFallbackSeek: Double?
     private var audioSettingsBusy = false
     private var audioSettingsMessage = ""
     private var audioTrackChoices: [TrackChoice] = []
@@ -369,6 +370,8 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
     private var colorEffectRequestedForVideo = false
     private var colorFilterVerified = false
     private var colorFilterActive = false
+    private var appliedVideoFilterSpec = ""
+    private var clarityRejected = false
     private var colorFilterOperation = 0
     private var colorFilterTimer: Timer?
     private var colorFilterFailed = false
@@ -398,6 +401,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         let id: String
         let caption: String
         let selected: Bool
+        var value: String? = nil
     }
     private var toolPanel: ToolPanel = .none
     private var toolbarFocused = false
@@ -436,6 +440,9 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
     private let trackPanel = UIView()
     private let trackTitle = UILabel()
     private var trackLabels: [UILabel] = []
+    private var trackValueLabels: [UILabel] = []
+    private var trackRowViews: [UIView] = []
+    private let trackFooter = UILabel()
 
     private let remote = RemoteSurface()
     private let panel = UIView()
@@ -791,7 +798,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
     // Recent tiles are real UIKit controls, not the playback RemoteSurface.
     // They handle Select themselves; Back still returns to Nuvio.
     override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-        if nativeAudioSession == nil, link == nil, presses.contains(where: { $0.type == .menu }) {
+        if link == nil, presses.contains(where: { $0.type == .menu }) {
             returnToNuvio()
             return
         }
@@ -817,11 +824,6 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
     func open(_ media: NativeStreamLink) {
         guard Thread.isMainThread else {
             DispatchQueue.main.async { [weak self] in self?.open(media) }
-            return
-        }
-        if let nativeAudioSession {
-            nativeReplacement = media
-            nativeAudioSession.stopForReplacement()
             return
         }
         stopSpeakerTest(resume: false)
@@ -927,12 +929,6 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         // A paired Nuvio timestamp is authoritative over an older local card.
         offeredResumePosition = media.companionSession != nil && media.resumeSeconds > 0
             ? media.resumeSeconds : max(media.resumeSeconds, remembered)
-        automaticNativeFallbackSeek = nativeFallbackPosition
-        nativeFallbackPosition = nil
-        if automaticNativeFallbackSeek != nil {
-            offeredResumePosition = 0
-            pendingResumePercent = nil
-        }
         NuvioPlaybackLibrary.shared.opened(media)
         // Do not display the offer while the hardware decoder or HDMI mode
         // is still starting. It becomes actionable only after playback starts.
@@ -957,7 +953,12 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         audioDelayMs = 0
         audioPreset = NuvioAudioPreset(rawValue: UserDefaults.standard.integer(forKey: "Nuvio.AudioPreset")) ?? .original
         customMix = NuvioAudioMix.loadCustom()
-        protectImmersiveAudio = UserDefaults.standard.object(forKey: "Nuvio.ProtectImmersiveAudio") as? Bool ?? true
+        nativeDolbyRequested = false
+        nativeDolbyVerified = false
+        nativeDolbyOperation += 1
+        pendingNativeMode = nil
+        audioFilterVerified = false
+        audioTrackMetadata = [:]
         audioSourceKnown = false
         immersiveSourcePossible = false
         audioSourceLayout = ""
@@ -996,6 +997,8 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         // after the user explicitly opts in to experimental HDR processing.
         vividEnabled = NuvioVividPreferences.isEnabled()
         colorFilterActive = false
+        appliedVideoFilterSpec = ""
+        clarityRejected = false
         colorFilterInFlight = false
         colorCopyMode = false
         colorEffectRequestedForVideo = false
@@ -1212,14 +1215,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
                     }
                     self.statusLabel.text = ""
                     self.showPanel()
-                    if let fallback = self.automaticNativeFallbackSeek {
-                        self.automaticNativeFallbackSeek = nil
-                        if fallback.isFinite, fallback > 2 {
-                            core.commandAsync(["seek", String(fallback), "absolute"]) { _ in }
-                        }
-                    } else {
-                        self.offerResumeForSevenSeconds()
-                    }
+                    self.offerResumeForSevenSeconds()
                     self.scheduleAudioMetadata()
                     // Defer subtitles until after the video is running.
                     if self.permanentlyDisableSubtitles {
@@ -1736,15 +1732,46 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         rows.addArrangedSubview(trackTitle)
         trackTitle.heightAnchor.constraint(equalToConstant: 40).isActive = true
         for _ in 0..<8 {
+            let row = UIView()
+            row.layer.cornerRadius = 9
+            row.clipsToBounds = true
             let label = UILabel()
-            label.font = .systemFont(ofSize: 19)
+            label.translatesAutoresizingMaskIntoConstraints = false
+            label.font = .systemFont(ofSize: 21, weight: .medium)
             label.textColor = .white
             label.adjustsFontSizeToFitWidth = true
-            label.minimumScaleFactor = 0.75
-            label.heightAnchor.constraint(equalToConstant: 35).isActive = true
+            label.minimumScaleFactor = 0.7
+            let value = UILabel()
+            value.translatesAutoresizingMaskIntoConstraints = false
+            value.font = .monospacedDigitSystemFont(ofSize: 19, weight: .regular)
+            value.textAlignment = .right
+            value.textColor = .lightGray
+            value.adjustsFontSizeToFitWidth = true
+            value.minimumScaleFactor = 0.65
+            value.setContentCompressionResistancePriority(.required, for: .horizontal)
+            row.addSubview(label)
+            row.addSubview(value)
+            let height = row.heightAnchor.constraint(equalToConstant: 42)
+            height.priority = .defaultHigh
+            NSLayoutConstraint.activate([
+                height,
+                label.leadingAnchor.constraint(equalTo: row.leadingAnchor, constant: 12),
+                label.centerYAnchor.constraint(equalTo: row.centerYAnchor),
+                label.trailingAnchor.constraint(lessThanOrEqualTo: value.leadingAnchor, constant: -12),
+                value.trailingAnchor.constraint(equalTo: row.trailingAnchor, constant: -12),
+                value.centerYAnchor.constraint(equalTo: row.centerYAnchor),
+                value.widthAnchor.constraint(lessThanOrEqualTo: row.widthAnchor, multiplier: 0.52)
+            ])
             trackLabels.append(label)
-            rows.addArrangedSubview(label)
+            trackValueLabels.append(value)
+            trackRowViews.append(row)
+            rows.addArrangedSubview(row)
         }
+        trackFooter.font = .systemFont(ofSize: 17, weight: .medium)
+        trackFooter.textColor = UIColor.white.withAlphaComponent(0.75)
+        trackFooter.numberOfLines = 3
+        trackFooter.isHidden = true
+        rows.addArrangedSubview(trackFooter)
         let movableThumbnailX = filmStrip.centerXAnchor.constraint(
             equalTo: view.leadingAnchor, constant: view.bounds.midX)
         thumbnailCenterXConstraint = movableThumbnailX
@@ -1854,7 +1881,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
             colorStatusLabel.bottomAnchor.constraint(equalTo: picturePanel.bottomAnchor, constant: -20),
             trackPanel.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -35),
             trackPanel.bottomAnchor.constraint(equalTo: panel.topAnchor, constant: -22),
-            trackPanel.widthAnchor.constraint(equalToConstant: 550),
+            trackPanel.widthAnchor.constraint(equalToConstant: 650),
             rows.leadingAnchor.constraint(equalTo: trackPanel.leadingAnchor, constant: 23),
             rows.trailingAnchor.constraint(equalTo: trackPanel.trailingAnchor, constant: -23),
             rows.topAnchor.constraint(equalTo: trackPanel.topAnchor, constant: 20),
@@ -1946,11 +1973,16 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
             colorStatusLabel.text = clarityMessage
         } else if selectedPictureControl == 9 && !clarityAvailable {
             colorStatusLabel.text = "Clarity requires confirmed SDR (up to 4K).\nHDR and Dolby Vision remain untouched."
-        } else if selectedPictureControl == 9 && clarity != .off && !colorFilterInFlight && !colorFilterFailed {
-            let large = (claritySourceSize?.width ?? 0) > 1920 || (claritySourceSize?.height ?? 0) > 1080
-            colorStatusLabel.text = large
-                ? "Experimental SDR cleanup • native resolution\n4K uses lighter filters; no extra upscale."
-                : "Experimental SDR cleanup • not AI\nUpscale targets up to 1440p; Select turns off."
+        } else if selectedPictureControl == 9 {
+            if colorFilterInFlight {
+                colorStatusLabel.text = "Applying SDR clarity…"
+            } else if clarity == .off {
+                colorStatusLabel.text = "Select cycles clarity modes. Left/right adjusts.\nOnly confirmed SDR is processed."
+            } else {
+                let containsClarity = appliedVideoFilterSpec.contains("scale=")
+                let active = colorFilterVerified && containsClarity ? "Filter active" : (colorFilterActive && containsClarity ? "Filter accepted" : "Waiting for filter")
+                colorStatusLabel.text = active + " • spatial resampling, not AI\nSelect cycles; left/right adjusts."
+            }
         } else if pendingDolbyVisionOutputRestore {
             colorStatusLabel.text = "Restoring native Dolby Vision…\nRemoving color filters before switching output."
         } else if requiresNativeDolbyVision && dolbyVisionOutputEnabled {
@@ -2057,6 +2089,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
             let ceiling = large ? NuvioClarity.detail.rawValue : NuvioClarity.upscale.rawValue
             let next = max(0, min(ceiling, clarity.rawValue + direction))
             clarityMessage = ""
+            clarityRejected = false
             clarity = NuvioClarity(rawValue: next) ?? .off
             scheduleColorFilterUpdate()
         case 0 where requiresNativeDolbyVision:
@@ -2122,6 +2155,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         horizontalStretch = 1
         clarity = .off
         clarityMessage = ""
+        clarityRejected = false
         UserDefaults.standard.set(100, forKey: savedVerticalStretchKey)
         UserDefaults.standard.set(100, forKey: savedHorizontalStretchKey)
         colorSaturation = 1.0
@@ -2156,17 +2190,18 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
                   self.core === playbackCore else { return }
             let gamma = (try? result.get())?.lowercased() ?? ""
             let previousGamma = self.clarityGamma
-            self.clarityGamma = gamma
-            if self.claritySourceSize == nil { self.claritySourceSize = playbackCore.videoSize }
+            if !gamma.isEmpty && gamma != "auto" { self.clarityGamma = gamma }
+            if self.claritySourceSize == nil, let size = playbackCore.videoSize,
+               size.width >= 16, size.height >= 16 { self.claritySourceSize = size }
             // The VideoToolbox/AVDisplayManager path preserves source HDR
             // metadata. Do not insert SDR lavfi processing into DV/PQ/HLG.
             let dv = playbackCore.doviProfile > 0
             let hdr = dv
                 || playbackCore.lastSigPeak > 1.05
-                || gamma.contains("smpte2084")
-                || gamma.contains("pq")
-                || gamma.contains("hlg")
-                || gamma.contains("arib")
+                || self.clarityGamma.contains("smpte2084")
+                || self.clarityGamma.contains("pq")
+                || self.clarityGamma.contains("hlg")
+                || self.clarityGamma.contains("arib")
             if dv {
                 self.originalIsDolbyVision = true
                 if self.originalDolbyVisionProfile == 0 {
@@ -2180,9 +2215,10 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
             if self.sourceColorMetadataReady
                 && self.sourceIsHDR == hdr
                 && self.sourceIsDolbyVision == dv {
-                if (dv && self.pictureFiltersBlockedByDolbyVision) || (previousGamma != gamma && self.clarity != .off) {
+                if (dv && self.pictureFiltersBlockedByDolbyVision) || (previousGamma != self.clarityGamma && self.clarity != .off) {
                     self.scheduleColorFilterUpdate()
                 }
+                self.updatePictureLabels()
                 return
             }
             // If an active experimental filter caused an apparent loss of
@@ -2224,26 +2260,68 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
             && (!sourceIsHDR || experimentalHDRColorBoost)
             && !colorFilterFailed
         let clarityFilters: [String]
-        if clarityAvailable, let size = claritySourceSize {
+        if clarityAvailable, !clarityRejected, let size = claritySourceSize {
             clarityFilters = clarity.filters(width: Int(size.width), height: Int(size.height))
         } else {
             clarityFilters = []
         }
         let enabled = colorEnabled || !clarityFilters.isEmpty
+        // MPVKit's pinned FFmpeg supports lutyuv, but its old constant
+        // brightness offset also brightened source-encoded black letterbox
+        // and pillarbox pixels. Keep their original YUV black levels (SDR
+        // and HDR) while fading the normal brightness/contrast changes into
+        // the actual picture. This is a per-pixel black-matte detector, not
+        // a rectangle overlay that could crop content or clash with zoom.
+        // Native display bars are already pure black. Native DV output is
+        // protected; compatible DV-to-HDR fallbacks require explicit HDR opt-in.
+        let colorSpec = NuvioBlackBarProtection.videoFilter(
+            contrast: colorContrast, brightness: colorBrightness,
+            saturation: colorSaturation, vivid: vividEnabled)
+        let spec: String
+        if clarityFilters.isEmpty {
+            spec = colorSpec
+        } else {
+            // Keep one named graph and the original LUT; apply cleanup first.
+            let prefix = "@nuvio-color:lavfi=["
+            var chain = clarityFilters
+            if colorEnabled {
+                chain.append(String(colorSpec.dropFirst(prefix.count).dropLast()))
+            }
+            spec = prefix + chain.joined(separator: ",") + "]"
+        }
+        let desiredSpec = enabled ? spec : ""
+        if colorFilterActive && appliedVideoFilterSpec == desiredSpec {
+            updatePictureLabels()
+            return
+        }
 
         // Never stack two filter graphs. Changes and disable requests remove
         // the existing graph before any other decoder configuration.
         if colorFilterActive {
             colorFilterInFlight = true
-            playbackCore.commandAsync(["vf", "remove", "@nuvio-color"]) {
-                [weak self, weak playbackCore] _ in
-                guard let self, let playbackCore, self.core === playbackCore,
-                      self.playbackGeneration == generation else { return }
+            func removed() {
+                guard self.core === playbackCore, self.playbackGeneration == generation else { return }
                 self.colorFilterInFlight = false
                 self.colorFilterActive = false
+                self.appliedVideoFilterSpec = ""
                 self.colorFilterVerified = false
                 self.scheduleColorFilterUpdate()
                 self.updatePictureLabels()
+            }
+            playbackCore.commandAsync(["vf", "remove", "@nuvio-color"]) {
+                [weak self, weak playbackCore] result in
+                guard let self, let playbackCore, self.core === playbackCore,
+                      self.playbackGeneration == generation else { return }
+                if case .success = result { removed(); return }
+                playbackCore.setPropertyAsync("vf", value: "") { result in
+                    if case .success = result { removed(); return }
+                    guard self.core === playbackCore, self.playbackGeneration == generation else { return }
+                    self.colorFilterInFlight = false
+                    self.colorFilterFailed = true
+                    self.clarityRejected = true
+                    self.clarityMessage = "Could not clear the video filter. Reopen playback to restore original."
+                    self.updatePictureLabels()
+                }
             }
             return
         }
@@ -2304,29 +2382,6 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
             return
         }
 
-        // MPVKit's pinned FFmpeg supports lutyuv, but its old constant
-        // brightness offset also brightened source-encoded black letterbox
-        // and pillarbox pixels. Keep their original YUV black levels (SDR
-        // and HDR) while fading the normal brightness/contrast changes into
-        // the actual picture. This is a per-pixel black-matte detector, not
-        // a rectangle overlay that could crop content or clash with zoom.
-        // Native display bars are already pure black. Native DV output is
-        // protected; compatible DV-to-HDR fallbacks require explicit HDR opt-in.
-        let colorSpec = NuvioBlackBarProtection.videoFilter(
-            contrast: colorContrast, brightness: colorBrightness,
-            saturation: colorSaturation, vivid: vividEnabled)
-        let spec: String
-        if clarityFilters.isEmpty {
-            spec = colorSpec
-        } else {
-            // Keep one named graph and the original LUT; apply cleanup first.
-            let prefix = "@nuvio-color:lavfi=["
-            var chain = clarityFilters
-            if colorEnabled {
-                chain.append(String(colorSpec.dropFirst(prefix.count).dropLast()))
-            }
-            spec = prefix + chain.joined(separator: ",") + "]"
-        }
         colorFilterInFlight = true
         colorFilterVerified = false
         updatePictureLabels()
@@ -2340,8 +2395,8 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
                 if !clarityFilters.isEmpty {
                     // A pinned FFmpeg build might omit a filter. Restore
                     // previous Vivid/color behavior instead of losing playback.
-                    self.clarity = .off
-                    self.clarityMessage = "Clarity filter unavailable; previous picture restored."
+                    self.clarityRejected = true
+                    self.clarityMessage = "Clarity rejected by the video renderer. Left/right or Select retries."
                 } else {
                     self.colorFilterFailed = true
                     self.experimentalHDRColorBoost = false
@@ -2351,6 +2406,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
                 self.scheduleColorFilterUpdate()
             } else {
                 self.colorFilterActive = true
+                self.appliedVideoFilterSpec = desiredSpec
                 // Successful addition is not proof of active processing.
                 // Inspect the named runtime filter list.
                 playbackCore.getPropertyAsync("vf") { [weak self, weak playbackCore] property in
@@ -2370,18 +2426,26 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
                         guard let self, let playbackCore,
                               self.core === playbackCore,
                               self.playbackGeneration == generation,
-                              self.colorFilterActive,
+                              self.colorFilterActive, self.appliedVideoFilterSpec == desiredSpec,
                               (self.colorEffectRequestedForVideo || self.vividEnabled || self.clarity != .off) else { return }
                         playbackCore.getPropertyAsync("hwdec-current") {
                             [weak self, weak playbackCore] decoderResult in
                             guard let self, let playbackCore,
                                   self.core === playbackCore,
                                   self.playbackGeneration == generation,
-                                  self.colorFilterActive else { return }
+                                  self.colorFilterActive,
+                                  self.appliedVideoFilterSpec == desiredSpec else { return }
                             let actual = (try? decoderResult.get()) ?? "unknown"
                             NSLog("[NuvioColor] actual hwdec after settle=%@", actual)
-                            if actual == "videotoolbox" {
-                                self.colorFilterFailed = true
+                            if actual == "videotoolbox" && !self.colorFilterVerified {
+                                // A named graph reported active is stronger evidence than
+                                // a transient hwdec-current value from decoder negotiation.
+                                if !clarityFilters.isEmpty {
+                                    self.clarityRejected = true
+                                    self.clarityMessage = "Decoder cannot apply clarity; previous picture restored."
+                                } else {
+                                    self.colorFilterFailed = true
+                                }
                                 self.experimentalHDRColorBoost = false
                                 self.colorEffectRequestedForVideo = false
                                 self.scheduleColorFilterUpdate()
@@ -2505,11 +2569,9 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
                 if selectedPictureControl == 8 {
                     toggleVivid()
                 } else if selectedPictureControl == 9 {
-                    clarity = .off
-                    clarityMessage = ""
-                    scheduleColorFilterUpdate()
-                    updatePictureLabels()
-                    showPanel()
+                    let large = (claritySourceSize?.width ?? 0) > 1920 || (claritySourceSize?.height ?? 0) > 1080
+                    let ceiling = large ? NuvioClarity.detail.rawValue : NuvioClarity.upscale.rawValue
+                    changePictureValue(clarity.rawValue >= ceiling ? -ceiling : 1)
                 } else if selectedPictureControl == 0 {
                     toggleDolbyVisionOutput()
                 } else {
@@ -3016,7 +3078,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
     private var returningToNuvio = false
 
     private func returnToNuvio() {
-        guard nativeAudioSession == nil, !returningToNuvio, let url = returnToNuvioURL else { return }
+        guard !returningToNuvio, let url = returnToNuvioURL else { return }
         returningToNuvio = true
         UIApplication.shared.open(url, options: [:]) { [weak self] opened in
             self?.returningToNuvio = false
@@ -3041,10 +3103,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
 
     private func closeToolPanel() {
         if toolPanel == .audio && audioPage != .main {
-            stopSpeakerTest(resume: true)
-            audioPage = .main
-            choiceIndex = 0
-            refreshAudioSettingsRows()
+            backAudioPage()
             showPanel()
             return
         }
@@ -3084,37 +3143,54 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
     private func renderTrackPanel() {
         picturePanel.isHidden = true
         trackPanel.isHidden = false
+        trackFooter.isHidden = toolPanel != .audio
         if toolPanel == .info {
-            trackTitle.text = "FILE INFORMATION"
+            trackTitle.text = "File information"
             for i in trackLabels.indices {
+                trackRowViews[i].isHidden = i >= infoRows.count
+                trackRowViews[i].backgroundColor = .clear
                 trackLabels[i].text = i < infoRows.count ? infoRows[i] : ""
                 trackLabels[i].textColor = .white.withAlphaComponent(0.86)
+                trackValueLabels[i].text = ""
             }
-        } else {
-            if toolPanel == .audio {
-                switch audioPage {
-                case .main: trackTitle.text = "AUDIO • SELECT / LEFT / RIGHT"
-                case .mix: trackTitle.text = "PCM MIX • LEFT / RIGHT"
-                case .equalizer: trackTitle.text = "10-BAND EQ • LEFT / RIGHT"
-                case .diagnostics: trackTitle.text = "AUDIO OUTPUT • REFRESH"
-                case .speakerTest: trackTitle.text = "PCM SPEAKER TEST"
-                }
-            } else { trackTitle.text = "SUBTITLES" }
-            if trackChoices.isEmpty {
-                trackLabels[0].text = "No tracks found (or still loading)…"
-                for i in 1..<trackLabels.count { trackLabels[i].text = "" }
+            return
+        }
+        if toolPanel == .audio {
+            switch audioPage {
+            case .main: trackTitle.text = "Audio"
+            case .tracks: trackTitle.text = "Audio tracks"
+            case .presets: trackTitle.text = "Sound preset"
+            case .mix: trackTitle.text = "Sound adjustments"
+            case .equalizer: trackTitle.text = "Equalizer"
+            case .output: trackTitle.text = "Output & synchronization"
+            case .diagnostics: trackTitle.text = "Audio diagnostics"
+            case .speakerTest: trackTitle.text = "Speaker test"
+            }
+            var status = audioStatusText
+            if audioPage == .mix, (NuvioAudioMix.channelMap(audioSourceLayout)?.channels.count ?? 0) < 3 {
+                status += "\nChannel trims require multichannel PCM."
+            } else if audioPage == .speakerTest {
+                status += "\nLow-level PCM test only; not Atmos height channels."
+            }
+            trackFooter.text = status
+        } else { trackTitle.text = "Subtitles" }
+        let top = max(0, min(choiceIndex - 3, max(0, trackChoices.count - trackLabels.count)))
+        for row in trackLabels.indices {
+            let index = top + row
+            let exists = index < trackChoices.count
+            trackRowViews[row].isHidden = !exists && !(trackChoices.isEmpty && row == 0)
+            if exists {
+                let track = trackChoices[index]
+                let focused = choiceIndex == index
+                trackLabels[row].text = track.caption
+                trackValueLabels[row].text = track.value ?? (track.selected ? "✓" : "")
+                trackLabels[row].textColor = focused ? .white : UIColor.white.withAlphaComponent(0.85)
+                trackValueLabels[row].textColor = focused ? .white : .lightGray
+                trackRowViews[row].backgroundColor = focused ? UIColor.white.withAlphaComponent(0.15) : .clear
             } else {
-                let top = max(0, min(choiceIndex - 3, max(0, trackChoices.count - trackLabels.count)))
-                for row in trackLabels.indices {
-                    let index = top + row
-                    if index < trackChoices.count {
-                        let track = trackChoices[index]
-                        let prefix = choiceIndex == index ? "▶  " : "    "
-                        let suffix = track.selected ? "  ✓" : ""
-                        trackLabels[row].text = prefix + track.caption + suffix
-                        trackLabels[row].textColor = choiceIndex == index ? .white : .lightGray
-                    } else { trackLabels[row].text = "" }
-                }
+                trackLabels[row].text = trackChoices.isEmpty && row == 0 ? "Reading tracks…" : ""
+                trackValueLabels[row].text = ""
+                trackRowViews[row].backgroundColor = .clear
             }
         }
     }
@@ -3151,6 +3227,8 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         if toolPanel == .audio {
             hasSelectedPreferredAudio = true
             selectAudioTrack(choice.id)
+            // Stay in the track page so the new checkmark and status are visible.
+            return
         } else {
             hasSelectedSubtitlesManually = true
             core.setProperty(property, value: choice.id)
@@ -3159,11 +3237,9 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
     }
 
     private var effectiveAudioMix: NuvioAudioMix { audioPreset.mix(custom: customMix) }
-    private var audioEffectsProtected: Bool {
-        protectImmersiveAudio && (!audioSourceKnown || immersiveSourcePossible)
-    }
-    private func setting(_ id: String, _ caption: String) -> TrackChoice {
-        TrackChoice(id: "setting-" + id, caption: caption, selected: false)
+    private var audioEffectsProtected: Bool { nativeDolbyRequested }
+    private func setting(_ id: String, _ caption: String, _ value: String? = nil) -> TrackChoice {
+        TrackChoice(id: "setting-" + id, caption: caption, selected: false, value: value)
     }
     private func db(_ value: Int) -> String { value > 0 ? "+\(value) dB" : "\(value) dB" }
     private func audioOutputValue(_ output: NuvioAudioOutput) -> String {
@@ -3172,72 +3248,88 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         }
         return output.mpvValue
     }
+    private var audioStatusText: String {
+        if audioSettingsBusy || audioTrackChangeBusy || audioMixBusy { return audioSettingsMessage.isEmpty ? "Applying audio settings…" : audioSettingsMessage }
+        if !audioSettingsMessage.isEmpty {
+            if !nativeDolbyRequested && !activeAudioFilter.isEmpty && !audioMixFailed {
+                return audioSettingsMessage + (audioFilterVerified ? " · PCM effects active" : " · PCM filter accepted")
+            }
+            return audioSettingsMessage
+        }
+        if nativeDolbyRequested { return nativeDolbyVerified ? "Native DD+ active · Atmos depends on source and soundbar" : "Checking native Dolby output…" }
+        if audioMixFailed { return "PCM effect unavailable · original audio retained" }
+        if !activeAudioFilter.isEmpty { return audioFilterVerified ? "PCM effects active" : "PCM filter accepted · output not yet verified" }
+        if audioPreset == .original { return "Original decoded PCM · no effects" }
+        return "No applicable PCM effects for this source"
+    }
 
     private func audioSettingsRows() -> [TrackChoice] {
         let mix = effectiveAudioMix
         let session = AVAudioSession.sharedInstance()
-        let note = audioSettingsBusy || audioMixBusy ? "Applying audio settings…" :
-            (!audioSettingsMessage.isEmpty ? audioSettingsMessage :
-                (audioEffectsProtected ? "PCM effects bypassed • immersive protection" : "PCM audio • native Atmos not verified"))
         switch audioPage {
         case .main:
+            let codec = audioProperties["codec"] ?? audioProperties["codecName"] ?? ""
             return [
-                setting("native", "Try native Atmos playback…"),
-                setting("preset", "Preset: " + audioPreset.title),
-                setting("output", "Output: " + audioOutput.title),
-                setting("quality", "Auto best English audio: " + (audioAutoQuality ? "On" : "Off")),
-                setting("protect", "Protect possible immersive tracks: " + (protectImmersiveAudio ? "On" : "Off")),
-                setting("delay", "Audio delay: \(audioDelayMs) ms (Select resets)"),
-                setting("mix", "Channel levels & volume leveling…"),
-                setting("eq", "10-band equalizer…"),
-                setting("diagnostics", "Audio output diagnostics…"),
-                setting("speakers", "Speaker test…"),
-                setting("message", note)
-            ] + audioTrackChoices
-        case .mix:
-            let channelKnown = NuvioAudioMix.channelMap(audioSourceLayout)?.channels.count ?? 0
-            return [
-                setting("back", "‹ Audio"),
-                setting("center", "Center / dialogue: " + db(mix.center)),
-                setting("surround", "Surround levels: " + db(mix.surround)),
-                setting("dialogue", "Dialogue presence EQ: " + (mix.presence ? "On" : "Off")),
-                setting("quiet", "Reduce loud sounds: " + (mix.compression ? "On" : "Off")),
-                setting("leveling", "Volume leveling: " + (mix.leveling ? "On" : "Off")),
-                setting("resetmix", "Reset custom mix"),
-                setting("message", channelKnown > 2 ? note : "Channel trims need a recognized surround source")
+                setting("tracks", "Audio tracks", codec.isEmpty ? "Choose ›" : codec.uppercased() + " ›"),
+                setting("preset", "Sound preset", (nativeDolbyRequested ? "PCM bypassed" : audioPreset.title) + " ›"),
+                setting("native", "Native Dolby audio", nativeDolbyRequested ? (nativeDolbyVerified ? "On" : "Checking…") : "Off"),
+                setting("mix", "Sound adjustments", "›"),
+                setting("outputpage", "Output & synchronization", "›"),
+                setting("diagnostics", "Diagnostics & speaker test", "›")
             ]
+        case .tracks:
+            return [setting("back", "‹ Audio")] + (audioTrackChoices.isEmpty
+                ? [setting("message", "Reading audio tracks…")] : audioTrackChoices)
+        case .presets:
+            return [setting("back", "‹ Audio")] + NuvioAudioPreset.allCases.map { preset in
+                TrackChoice(id: "setting-preset-\(preset.rawValue)", caption: preset.title,
+                    selected: audioPreset == preset, value: nil)
+            }
+        case .output:
+            return [setting("back", "‹ Audio"),
+                    setting("output", "PCM channel layout", audioOutput.title),
+                    setting("quality", "Best English audio", audioAutoQuality ? "On" : "Off"),
+                    setting("delay", "Audio delay", "\(audioDelayMs) ms")]
+        case .mix:
+            return [setting("back", "‹ Audio"),
+                    setting("center", "Center channel", db(mix.center)),
+                    setting("surround", "Surround channels", db(mix.surround)),
+                    setting("dialogue", "Dialogue enhancement", mix.presence ? "On" : "Off"),
+                    setting("quiet", "Reduce loud sounds", mix.compression ? "On" : "Off"),
+                    setting("leveling", "Volume leveling", mix.leveling ? "On" : "Off"),
+                    setting("eq", "10-band equalizer", "›"),
+                    setting("resetmix", "Reset custom mix")]
         case .equalizer:
-            var rows = [setting("back", "‹ Audio"), setting("reseteq", "Reset equalizer")]
+            var rows = [setting("back", "‹ Sound adjustments"), setting("reseteq", "Reset equalizer")]
             for (index, frequency) in NuvioAudioMix.frequencies.enumerated() {
                 let label = frequency >= 1000 ? "\(frequency / 1000) kHz" : "\(frequency) Hz"
-                rows.append(setting("band-\(index)", label + ": " + db(mix.bands[index])))
+                rows.append(setting("band-\(index)", label, db(mix.bands[index])))
             }
-            rows.append(setting("message", note))
             return rows
         case .diagnostics:
             let route = session.currentRoute.outputs.map { $0.portName }.joined(separator: ", ")
             return [
                 setting("back", "‹ Audio"),
+                setting("speakers", "Speaker test", "›"),
                 setting("refreshdiagnostics", "Refresh measurements"),
-                setting("message", "Source: " + (audioProperties["codecName"] ?? "Unknown")),
-                setting("message", "Source layout: " + (audioSourceLayout.isEmpty ? "Unknown" : audioSourceLayout)),
-                setting("message", "Source rate / format: " + (audioProperties["inputRate"] ?? "?") + " Hz / " + (audioProperties["inputFormat"] ?? "?")),
-                setting("message", "MPV output: " + (audioProperties["outputLayout"] ?? "?") + " · " + (audioProperties["outputRate"] ?? "?") + " Hz"),
-                setting("message", "Output sample format: " + (audioProperties["outputFormat"] ?? "?")),
-                setting("message", "Route: " + (route.isEmpty ? "Unknown" : route)),
-                setting("message", "tvOS channels: \(session.outputNumberOfChannels) · max \(session.maximumOutputNumberOfChannels)"),
-                setting("message", "Object audio: " + (immersiveSourcePossible ? "Possible source; output unverified" : "Not identified")),
-                setting("message", activeAudioFilter.isEmpty ? "Effects: bypassed / neutral" : "Effects: PCM filter requested"),
-                setting("message", note)
+                setting("message", "Source", (audioProperties["codec"] ?? audioProperties["codecName"] ?? "Unknown").uppercased()),
+                setting("message", "Source layout", audioSourceLayout.isEmpty ? "Unknown" : audioSourceLayout),
+                setting("message", "Source sample rate", (audioProperties["inputRate"] ?? "?") + " Hz"),
+                setting("message", "Output driver", audioProperties["driver"] ?? "?"),
+                setting("message", "Output format", audioProperties["outputFormat"] ?? "?"),
+                setting("message", "Output layout", audioProperties["outputLayout"] ?? "?"),
+                setting("message", "Output sample rate", (audioProperties["outputRate"] ?? "?") + " Hz"),
+                setting("message", "Audio route", route.isEmpty ? "Unknown" : route),
+                setting("message", "tvOS output / max", "\(session.outputNumberOfChannels) / \(session.maximumOutputNumberOfChannels)"),
+                setting("message", "Native DD+ output", nativeDolbyVerified ? "Verified by player" : "Not verified"),
+                setting("message", "Atmos source", immersiveSourcePossible ? "Possible" : "Not identified"),
+                setting("message", "PCM effects", activeAudioFilter.isEmpty ? "Off" : (audioFilterVerified ? "Active" : "Accepted"))
             ]
         case .speakerTest:
             let names = speakerTestChannels == 8 ? NuvioSpeakerTest.names71 : NuvioSpeakerTest.names51
-            return [setting("back", "‹ Audio"),
-                    setting("testlayout", "Test layout: \(speakerTestChannels == 8 ? "7.1" : "5.1")"),
-                    setting("message", "Route reports max \(session.maximumOutputNumberOfChannels) channels"),
-                    setting("message", "Turn volume down; select each speaker")] +
-                names.enumerated().map { setting("test-\($0.offset)", "Play • " + $0.element) } +
-                [setting("message", "PCM test only; no Atmos height verification"), setting("message", note)]
+            return [setting("back", "‹ Diagnostics"),
+                    setting("testlayout", "Test layout", speakerTestChannels == 8 ? "7.1" : "5.1")] +
+                names.enumerated().map { setting("test-\($0.offset)", $0.element, "Play") }
         }
     }
 
@@ -3247,13 +3339,30 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         choiceIndex = min(choiceIndex, max(0, trackChoices.count - 1))
         renderTrackPanel()
     }
-    private func showAudioPage(_ page: AudioPage) {
+    private func showAudioPage(_ page: AudioPage, selection: Int = 0) {
         stopSpeakerTest(resume: true)
         audioPage = page
-        choiceIndex = 0
+        choiceIndex = selection
         if page == .diagnostics { scheduleAudioMetadata() }
+        if page == .tracks {
+            trackRefreshID += 1
+            loadTracks(request: trackRefreshID)
+        }
         refreshAudioSettingsRows()
     }
+    private func backAudioPage() {
+        switch audioPage {
+        case .equalizer: showAudioPage(.mix, selection: 6)
+        case .speakerTest: showAudioPage(.diagnostics, selection: 1)
+        case .tracks: showAudioPage(.main, selection: 0)
+        case .presets: showAudioPage(.main, selection: 1)
+        case .mix: showAudioPage(.main, selection: 3)
+        case .output: showAudioPage(.main, selection: 4)
+        case .diagnostics: showAudioPage(.main, selection: 5)
+        case .main: break
+        }
+    }
+
     private func setAudioDelay(_ milliseconds: Int) {
         guard let core, !audioSettingsBusy else { return }
         let previous = audioDelayMs
@@ -3270,12 +3379,32 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
                 self.audioSettingsMessage = "Audio delay not supported"
             }
             self.refreshAudioSettingsRows()
+            self.drainAudioChanges()
+            self.applyAudioMix()
         }
     }
     private func changeAudioSetting(_ id: String, direction: Int, selected: Bool = false) {
-        guard let core, !audioSettingsBusy else { return }
-        if id == "setting-native" { if selected { confirmNativeAudio() }; return }
-        if id == "setting-back" { if selected { showAudioPage(.main) }; return }
+        guard let core else { return }
+        if id == "setting-native" {
+            requestNativeDolby(selected ? !nativeDolbyRequested : direction > 0)
+            return
+        }
+        if id == "setting-message" { return }
+        if id == "setting-back" { if selected { backAudioPage() }; return }
+        if id == "setting-tracks" { if selected { showAudioPage(.tracks) }; return }
+        if id == "setting-outputpage" { if selected { showAudioPage(.output) }; return }
+        if id == "setting-preset" && selected { showAudioPage(.presets); return }
+        if id.hasPrefix("setting-preset-"), let raw = Int(id.dropFirst("setting-preset-".count)),
+           let preset = NuvioAudioPreset(rawValue: raw) {
+            if selected {
+                guard !audioSettingsBusy, !audioTrackChangeBusy else { return }
+                audioSettingsMessage = ""
+                audioPreset = preset
+                saveMixAndApply()
+                showAudioPage(.main, selection: 1)
+            }
+            return
+        }
         if id == "setting-mix" { if selected { showAudioPage(.mix) }; return }
         if id == "setting-eq" { if selected { showAudioPage(.equalizer) }; return }
         if id == "setting-diagnostics" { if selected { showAudioPage(.diagnostics) }; return }
@@ -3285,6 +3414,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
             if selected { testSpeaker(index) }
             return
         }
+        guard !audioSettingsBusy, !audioTrackChangeBusy else { return }
         audioSettingsMessage = ""
         switch id {
         case "setting-testlayout":
@@ -3294,14 +3424,19 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
             let count = NuvioAudioPreset.allCases.count
             audioPreset = NuvioAudioPreset(rawValue: (audioPreset.rawValue + direction + count) % count) ?? .original
             saveMixAndApply()
-        case "setting-protect":
-            protectImmersiveAudio = selected ? !protectImmersiveAudio : direction > 0
-            UserDefaults.standard.set(protectImmersiveAudio, forKey: "Nuvio.ProtectImmersiveAudio")
-            applyAudioMix()
         case "setting-output":
             let previous = audioOutput
             let count = NuvioAudioOutput.allCases.count
             let next = NuvioAudioOutput(rawValue: (previous.rawValue + direction + count) % count) ?? .system
+            if nativeDolbyRequested {
+                // Layout selections are PCM-only. Keep the new preference and
+                // reapply it after returning from native Dolby.
+                audioOutput = next
+                UserDefaults.standard.set(next.rawValue, forKey: "Nuvio.AudioOutput")
+                requestNativeDolby(false)
+                return
+            }
+            guard !audioSettingsBusy, !audioTrackChangeBusy else { return }
             audioOutput = next
             audioSettingsBusy = true
             let value = audioOutputValue(next)
@@ -3319,6 +3454,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
                 }
                 self.scheduleAudioMetadata()
                 self.refreshAudioSettingsRows()
+                self.drainAudioChanges()
             }
         case "setting-quality":
             audioAutoQuality = selected ? !audioAutoQuality : direction > 0
@@ -3356,32 +3492,47 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
     private func saveMixAndApply() {
         customMix.saveCustom()
         UserDefaults.standard.set(audioPreset.rawValue, forKey: "Nuvio.AudioPreset")
-        applyAudioMix()
+        if nativeDolbyRequested && audioPreset != .original {
+            requestNativeDolby(false)
+        } else {
+            applyAudioMix()
+        }
     }
     private func applyAudioMix() {
         audioMixRequest += 1
         let request = audioMixRequest
-        guard let core, !audioMixBusy, !audioTrackChangeBusy else { return }
-        let graph = !audioSourceKnown || audioEffectsProtected ? "" : effectiveAudioMix.filter(layout: audioSourceLayout)
+        guard let core, !audioMixBusy, !audioTrackChangeBusy, !audioSettingsBusy,
+              !waitingForFirstFrame, !displayNegotiationPending else { return }
+        guard audioSourceKnown || audioEffectsProtected || effectiveAudioMix == NuvioAudioMix() else { return }
+        let sampleRate = Int(audioProperties["inputRate"] ?? "") ?? 48000
+        let graph = audioEffectsProtected ? "" : effectiveAudioMix.filter(layout: audioSourceLayout, sampleRate: sampleRate)
         guard graph != activeAudioFilter || audioMixFailed else { refreshAudioSettingsRows(); return }
         audioMixBusy = true
         audioMixFailed = false
+        audioFilterVerified = false
         refreshAudioSettingsRows()
         core.setPropertyAsync("af", value: graph) { [weak self, weak core] result in
             guard let self, let core, self.core === core else { return }
             self.audioMixBusy = false
             switch result {
-            case .success: self.activeAudioFilter = graph
-            case .failure:
+            case .success:
+                self.activeAudioFilter = graph
+                if !graph.isEmpty {
+                    core.getPropertyAsync("af") { [weak self, weak core] result in
+                        guard let self, let core, self.core === core, self.activeAudioFilter == graph else { return }
+                        self.audioFilterVerified = ((try? result.get()) ?? "").contains("nuvio-audio")
+                        self.refreshAudioSettingsRows()
+                    }
+                }
+            case .failure(let error):
                 self.activeAudioFilter = ""
                 self.audioMixFailed = true
-                self.audioSettingsMessage = "PCM filter rejected; restoring original audio"
+                self.audioSettingsMessage = "PCM effect rejected: " + error.localizedDescription
                 core.setProperty("af", value: "")
             }
             self.refreshAudioSettingsRows()
-            if let pending = self.pendingAudioTrackID {
-                self.pendingAudioTrackID = nil
-                self.selectAudioTrack(pending)
+            if self.pendingNativeMode != nil || self.pendingAudioTrackID != nil {
+                self.drainAudioChanges()
             } else if self.audioMixRequest != request { self.applyAudioMix() }
         }
     }
@@ -3389,8 +3540,14 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         guard let core else { return }
         // Serialize audio filter updates and track selection. A pan graph
         // authored for a 7.1 source must never leak into a stereo track.
-        if audioMixBusy || audioTrackChangeBusy {
+        if audioMixBusy || audioTrackChangeBusy || audioSettingsBusy {
             pendingAudioTrackID = id
+            return
+        }
+        if nativeDolbyRequested, let codec = audioTrackMetadata[id]?["codec"],
+           !NuvioImmersiveAudio.nativeDolbyCodec(codec) {
+            pendingAudioTrackID = id
+            requestNativeDolby(false)
             return
         }
         audioTrackChangeBusy = true
@@ -3405,18 +3562,34 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
                 self.audioSettingsMessage = "Could not remove old PCM filter; track unchanged"
                 self.pendingAudioTrackID = nil
                 self.scheduleAudioMetadata()
+                self.refreshAudioSettingsRows()
+                self.drainAudioChanges()
                 return
             }
             self.activeAudioFilter = ""
-            core.setPropertyAsync("aid", value: id) { [weak self, weak core] _ in
+            core.setPropertyAsync("aid", value: id) { [weak self, weak core] result in
                 guard let self, let core, self.core === core else { return }
                 self.audioTrackChangeBusy = false
-                if let next = self.pendingAudioTrackID {
-                    self.pendingAudioTrackID = nil
-                    self.selectAudioTrack(next)
-                } else {
+                if case .failure = result {
+                    self.audioSettingsMessage = "Audio track rejected; previous selection retained"
                     self.scheduleAudioMetadata()
+                    self.refreshAudioSettingsRows()
+                    self.drainAudioChanges()
+                    return
                 }
+                self.audioTrackChoices = self.audioTrackChoices.map {
+                    TrackChoice(id: $0.id, caption: $0.caption, selected: $0.id == id, value: $0.value)
+                }
+                self.audioSettingsMessage = ""
+                self.audioFilterVerified = false
+                self.scheduleAudioMetadata()
+                if self.nativeDolbyRequested {
+                    self.nativeDolbyVerified = false
+                    self.nativeDolbyOperation += 1
+                    self.verifyNativeDolby(operation: self.nativeDolbyOperation, attempt: 0)
+                }
+                self.refreshAudioSettingsRows()
+                self.drainAudioChanges()
             }
         }
     }
@@ -3428,6 +3601,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
             guard let self, let core, self.core === core, self.audioMetadataRequest == request, !self.audioTrackChangeBusy else { return }
             let keys = [
                 ("codecName", "audio-codec-name"), ("codec", "current-tracks/audio/codec"),
+                ("trackID", "current-tracks/audio/id"), ("driver", "current-ao"),
                 ("title", "current-tracks/audio/title"), ("profile", "current-tracks/audio/codec-desc"),
                 ("layout", "audio-params/hr-channels"), ("layoutRaw", "audio-params/channels"),
                 ("inputRate", "audio-params/samplerate"), ("inputFormat", "audio-params/format"),
@@ -3446,6 +3620,11 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
             group.notify(queue: .main) { [weak self, weak core] in
                 guard let self, let core, self.core === core, self.audioMetadataRequest == request, !self.audioTrackChangeBusy else { return }
                 self.audioProperties = values
+                if let id = values["trackID"] {
+                    self.audioTrackChoices = self.audioTrackChoices.map {
+                        TrackChoice(id: $0.id, caption: $0.caption, selected: $0.id == id, value: $0.value)
+                    }
+                }
                 let codec = (values["codec"] ?? "") + " " + (values["codecName"] ?? "")
                 self.audioSourceKnown = !codec.trimmingCharacters(in: .whitespaces).isEmpty
                 self.immersiveSourcePossible = NuvioImmersiveAudio.hint(codec: codec,
@@ -3460,7 +3639,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
     private func audioRouteChanged() {
         stopSpeakerTest(resume: true)
         guard let core else { return }
-        if audioOutput == .adaptive {
+        if audioOutput == .adaptive && !nativeDolbyRequested {
             let next = audioOutputValue(.adaptive)
             if lastAdaptiveLayout != next {
                 lastAdaptiveLayout = next
@@ -3478,6 +3657,11 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
     }
 
     private func testSpeaker(_ index: Int) {
+        if nativeDolbyRequested {
+            audioSettingsMessage = "Switch Native Dolby off before testing PCM speakers."
+            refreshAudioSettingsRows()
+            return
+        }
         guard let core, !speakerTestInProgress, !audioMixBusy, !audioTrackChangeBusy,
               !isPreparingPlayback, !waitingForFirstFrame, !displayNegotiationPending,
               targetSeconds == nil, mainFramePreviewOrigin == nil,
@@ -3524,69 +3708,190 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         refreshAudioSettingsRows()
     }
 
-    private func confirmNativeAudio() {
-        guard let media = link, core != nil, !isPreparingPlayback, !waitingForFirstFrame,
-              !displayNegotiationPending, presentedViewController == nil else { return }
-        guard NuvioImmersiveAudio.nativeContainerCandidate(media.url) else {
-            audioSettingsMessage = "Native mode cannot play this container; use custom PCM playback"
+    /// The exact pinned MPVKit includes an AVFoundation compressed E-AC-3
+    /// output which hands the elementary stream to AVPlayer. This keeps our
+    /// video decoder, seek previews and picture transforms. It is not raw
+    /// HDMI bitstream and does not support TrueHD or DTS object metadata.
+    private func setAudioOption(_ core: MpvPlayerCore, _ name: String, _ value: String,
+                                completion: @escaping (Bool) -> Void) {
+        core.setPropertyAsync(name, value: value) { [weak core] result in
+            if case .success = result { completion(true); return }
+            guard let core else { completion(false); return }
+            core.setPropertyAsync("options/" + name, value: value) { result in
+                if case .success = result { completion(true) } else { completion(false) }
+            }
+        }
+    }
+
+    private func requestNativeDolby(_ enabled: Bool) {
+        guard let core, !isPreparingPlayback, !waitingForFirstFrame, !displayNegotiationPending else {
+            audioSettingsMessage = "Wait until playback has started."
             refreshAudioSettingsRows()
             return
         }
-        let playback = playbackGeneration
-        let alert = UIAlertController(title: "Try native Atmos playback?",
-            message: "Uses Apple's player with no PCM effects. Custom picture controls, seek previews and external subtitles are unavailable in this mode. Compatible streams may preserve Atmos; verify on your soundbar. If the stream fails, Nuvio Player will reopen it.", preferredStyle: .alert)
-        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
-        alert.addAction(UIAlertAction(title: "Try Native Playback", style: .default) { [weak self] _ in
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
-                guard let self, self.playbackGeneration == playback else { return }
-                self.startNativeAudio(media)
-            }
-        })
-        present(alert, animated: true)
-    }
-    private func startNativeAudio(_ media: NativeStreamLink) {
-        guard let core, link?.url == media.url, link?.companionSession == media.companionSession,
-              nativeAudioSession == nil, presentedViewController == nil else { return }
-        let position = mainFramePreviewOrigin ?? mainFramePreviewRestoreTarget ?? core.timePos
-        let duration = core.duration > 0 ? core.duration : totalSeconds
-        let native = NuvioNativeAudioPlayback(media: media, startAt: position, originalDuration: duration,
-            autoEnglish: audioAutoQuality, disableSubtitles: permanentlyDisableSubtitles)
-        // Dispose MPV and its video/audio resources before starting AVKit.
-        leavePlayback(returnToCompanion: false)
-        nativeAudioSession = native
-        native.onProgress = { [weak self] position, duration in
-            self?.recordNativeHistory(media, position: position, duration: duration, finished: false)
+        guard !audioSettingsBusy, !audioTrackChangeBusy, !audioMixBusy else {
+            pendingNativeMode = enabled
+            audioSettingsMessage = "Audio change queued…"
+            refreshAudioSettingsRows()
+            return
         }
-        native.onFinish = { [weak self, weak native] outcome, position, duration in
-            guard let self, let native, self.nativeAudioSession === native else { return }
-            self.nativeAudioSession = nil
-            self.recordNativeHistory(media, position: position, duration: duration, finished: outcome == .ended)
-            self.historyHome.reload()
-            if let replacement = self.nativeReplacement {
-                self.nativeReplacement = nil
-                self.open(replacement)
+        if !enabled {
+            switchDolbyTransport(false, trackID: nil,
+                                 message: "PCM output restored")
+            return
+        }
+        // Use the current DD+ track if possible. Otherwise choose an English
+        // DD+ track (explicitly labelled Atmos takes precedence), never a
+        // different language simply because its codec is compatible.
+        hasSelectedPreferredAudio = true
+        audioSettingsMessage = "Looking for a DD+ audio track…"
+        refreshAudioSettingsRows()
+        core.getPropertyAsync("current-tracks/audio/id") { [weak self, weak core] result in
+            guard let self, let core, self.core === core else { return }
+            let currentID = (try? result.get()) ?? self.audioProperties["trackID"]
+            core.getPropertyAsync("current-tracks/audio/codec") { [weak self, weak core] codecResult in
+            guard let self, let core, self.core === core else { return }
+            let current = currentID.flatMap { self.audioTrackMetadata[$0] }
+            let selectedCodec = (try? codecResult.get()) ?? current?["codec"] ?? self.audioProperties["codec"] ?? ""
+            if NuvioImmersiveAudio.nativeDolbyCodec(selectedCodec) {
+                self.switchDolbyTransport(true, trackID: currentID, message: "")
                 return
             }
-            if outcome == .failed {
-                self.nativeFallbackPosition = position
-                self.open(media)
-                return
+            let eligible = self.audioTrackMetadata.values.filter {
+                NuvioImmersiveAudio.nativeDolbyCodec($0["codec"] ?? "") &&
+                    NuvioAudioQuality.preferredEnglishScore($0) != nil
             }
-            if outcome != .replaced, let session = media.companionSession,
-               (position > 2 || outcome == .ended),
-               let receipt = NuvioCompanionReceipt.receipt(session: session,
-                    position: position, duration: duration, finished: outcome == .ended) {
-                UIApplication.shared.open(receipt, options: [:], completionHandler: nil)
+            let best = eligible.max { lhs, rhs in
+                let a = (NuvioImmersiveAudio.explicitlyAtmos(lhs["title"] ?? "") ? 10000 : 0) +
+                    (NuvioAudioQuality.preferredEnglishScore(lhs) ?? 0)
+                let b = (NuvioImmersiveAudio.explicitlyAtmos(rhs["title"] ?? "") ? 10000 : 0) +
+                    (NuvioAudioQuality.preferredEnglishScore(rhs) ?? 0)
+                return a < b
+            }
+            if let id = best?["id"] {
+                self.switchDolbyTransport(true, trackID: id, message: "")
+            } else {
+                self.audioSettingsMessage = "Native Dolby requires a DD+ (E-AC-3) track. TrueHD/DTS use PCM."
+                self.refreshAudioSettingsRows()
+            }
             }
         }
-        native.present(from: self)
     }
-    private func recordNativeHistory(_ media: NativeStreamLink, position: Double, duration: Double, finished: Bool) {
-        guard position.isFinite, duration.isFinite, duration > 0, position >= 0,
-              position <= duration + 2, position > 2 || finished else { return }
-        let watched = finished ? duration : min(position, duration)
-        NuvioPlaybackLibrary.shared.update(media, position: watched, duration: duration,
-            finished: finished || watched / duration >= 0.95, frame: nil)
+
+    private func switchDolbyTransport(_ enabled: Bool, trackID: String?, message: String) {
+        guard let core else { return }
+        guard !audioSettingsBusy, !audioTrackChangeBusy, !audioMixBusy else {
+            pendingNativeMode = enabled
+            return
+        }
+        nativeDolbyOperation += 1
+        let operation = nativeDolbyOperation
+        nativeDolbyRequested = enabled
+        nativeDolbyVerified = false
+        audioSettingsBusy = true
+        audioTrackChangeBusy = true
+        audioMetadataRequest += 1
+        audioMixRequest += 1
+        audioSettingsMessage = enabled ? "Switching to native Dolby audio…" : "Switching to PCM…"
+        refreshAudioSettingsRows()
+
+        core.getPropertyAsync("current-tracks/audio/id") { [weak self, weak core] result in
+            guard let self, let core, self.core === core, self.nativeDolbyOperation == operation else { return }
+            let previousID = (try? result.get()) ?? self.audioProperties["trackID"] ?? "auto"
+            let target = trackID ?? previousID
+            // Retry the same decoded audio track after changing decoder
+            // negotiation. Removing aid first avoids stale PCM/IEC frames.
+            var commands: [(String, String)] = [
+                ("af", ""), ("aid", "no"), ("audio-spdif", enabled ? "eac3" : ""),
+                ("ao", enabled ? "avfoundation,audiounit," : "")
+            ]
+            if !enabled { commands.append(("audio-channels", self.audioOutputValue(self.audioOutput))) }
+            commands.append(("aid", target))
+            func finish(_ success: Bool) {
+                guard self.core === core, self.nativeDolbyOperation == operation else { return }
+                self.audioSettingsBusy = false
+                self.audioTrackChangeBusy = false
+                self.activeAudioFilter = ""
+                self.audioFilterVerified = false
+                self.audioSourceKnown = false
+                self.audioSourceLayout = ""
+                if success {
+                    self.audioSettingsMessage = enabled ? "Checking native Dolby output…" : message
+                    self.scheduleAudioMetadata()
+                    if enabled { self.verifyNativeDolby(operation: operation, attempt: 0) }
+                } else {
+                    self.nativeDolbyRequested = false
+                    self.nativeDolbyVerified = false
+                    self.audioSettingsMessage = "Native audio change rejected; attempted PCM recovery"
+                    self.scheduleAudioMetadata()
+                }
+                self.refreshAudioSettingsRows()
+                self.drainAudioChanges()
+            }
+            func recoverPCM() {
+                // Even if one option is rejected, always re-enable the
+                // original track. No unsupported compressed path remains on.
+                self.setAudioOption(core, "audio-spdif", "") { _ in
+                    self.setAudioOption(core, "ao", "") { _ in
+                        self.setAudioOption(core, "audio-channels", self.audioOutputValue(self.audioOutput)) { _ in
+                            core.setPropertyAsync("aid", value: previousID) { _ in finish(false) }
+                        }
+                    }
+                }
+            }
+            func next(_ index: Int) {
+                guard self.core === core, self.nativeDolbyOperation == operation else { return }
+                if index == commands.count { finish(true); return }
+                let (name, value) = commands[index]
+                let done: (Bool) -> Void = { ok in
+                    guard self.core === core, self.nativeDolbyOperation == operation else { return }
+                    if ok { next(index + 1) } else { recoverPCM() }
+                }
+                if name == "af" || name == "aid" {
+                    core.setPropertyAsync(name, value: value) { result in
+                        if case .success = result { done(true) } else { done(false) }
+                    }
+                } else { self.setAudioOption(core, name, value, completion: done) }
+            }
+            next(0)
+        }
+    }
+
+    private func verifyNativeDolby(operation: Int, attempt: Int) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + (attempt == 0 ? 1.5 : 2.5)) { [weak self] in
+            guard let self, let core = self.core, self.nativeDolbyRequested,
+                  self.nativeDolbyOperation == operation else { return }
+            core.getPropertyAsync("current-ao") { [weak self, weak core] driver in
+                guard let self, let core, self.core === core, self.nativeDolbyOperation == operation else { return }
+                core.getPropertyAsync("audio-out-params/format") { [weak self, weak core] format in
+                    guard let self, let core, self.core === core, self.nativeDolbyOperation == operation else { return }
+                    let driverName = (try? driver.get()) ?? ""
+                    let outputFormat = (try? format.get()) ?? ""
+                    if NuvioImmersiveAudio.nativeOutputVerified(driver: driverName, format: outputFormat) {
+                        self.nativeDolbyVerified = true
+                        self.audioSettingsMessage = "Native DD+ active • verify Atmos on soundbar"
+                        self.scheduleAudioMetadata()
+                        self.refreshAudioSettingsRows()
+                    } else if attempt < 2 {
+                        self.verifyNativeDolby(operation: operation, attempt: attempt + 1)
+                    } else {
+                        self.switchDolbyTransport(false, trackID: nil,
+                            message: "Native DD+ not negotiated; PCM restored")
+                    }
+                }
+            }
+        }
+    }
+
+    private func drainAudioChanges() {
+        guard !audioSettingsBusy, !audioTrackChangeBusy, !audioMixBusy else { return }
+        if let mode = pendingNativeMode {
+            pendingNativeMode = nil
+            requestNativeDolby(mode)
+        } else if let track = pendingAudioTrackID {
+            pendingAudioTrackID = nil
+            selectAudioTrack(track)
+        }
     }
 
     // Select only once per opened file, after the HDMI startup gate finishes.
@@ -3704,6 +4009,10 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
                 guard self.toolPanel == (wanted == .audio ? .audio : .subtitles) else { return }
                 if wanted == .audio {
                     self.audioTrackChoices = choices
+                    self.audioTrackMetadata = Dictionary(values.compactMap { item -> (String, [String: String])? in
+                        guard item["type"] == "audio", let id = item["id"] else { return nil }
+                        return (id, item)
+                    }, uniquingKeysWith: { first, _ in first })
                     self.refreshAudioSettingsRows()
                 } else {
                     self.trackChoices = choices
@@ -4359,6 +4668,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
 
     private func leavePlayback(naturalEnd: Bool = false, returnToCompanion: Bool = true) {
         stopSpeakerTest(resume: false)
+        nativeDolbyOperation += 1
         audioMixRequest += 1
         audioMetadataRequest += 1
         resumeOfferTimeout?.cancel()

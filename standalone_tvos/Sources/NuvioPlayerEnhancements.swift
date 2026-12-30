@@ -72,23 +72,25 @@ enum NuvioClarity: Int, CaseIterable {
             width > 0 && height > 0 && width <= 4096 && height <= 2160
     }
 
+    /// The currently pinned MPVKit FFmpeg disables hqdn3d and unsharp.
+    /// Use its enabled scale filter for an actual spatial smoothing pass
+    /// and reconstruction. This is resampling, not temporal denoising or AI.
     func filters(width: Int, height: Int) -> [String] {
-        guard self != .off, width > 0, height > 0 else { return [] }
+        guard self != .off, width >= 16, height >= 16 else { return [] }
         let large = width > 1920 || height > 1080
-        // Keep 4K cleanup conservative (no extra upscale/temporal passes).
-        var graph = [large ? "hqdn3d=1.2:0.9:0:0" : "hqdn3d=2.0:1.5:2.5:1.8"]
-        if self == .detail || self == .upscale {
-            graph.append(large ? "unsharp=3:3:0.18:3:3:0" : "unsharp=5:5:0.35:3:3:0")
-        }
-        if self == .upscale && !large {
-            // Maintain aspect ratio and even dimensions; upper bound 2560×1440.
-            let factor = min(1.5, min(2560.0 / Double(width), 1440.0 / Double(height)))
-            let w = max(2, Int(Double(width) * factor / 2) * 2)
-            let h = max(2, Int(Double(height) * factor / 2) * 2)
-            if w > width && h > height { graph.append("scale=\(w):\(h):flags=lanczos") }
-        }
-        return graph
+        let reduction = self == .clean ? (large ? 0.90 : 0.85) : 0.93
+        func even(_ n: Double) -> Int { max(2, Int(n / 2) * 2) }
+        let w = even(Double(width) * reduction)
+        let h = even(Double(height) * reduction)
+        let factor = self == .upscale && !large
+            ? min(1.5, min(2560.0 / Double(width), 1440.0 / Double(height))) : 1.0
+        let outW = even(Double(width) * factor)
+        let outH = even(Double(height) * factor)
+        let reconstruction = self == .clean ? "bicubic" : "lanczos"
+        return ["scale=\(w):\(h):flags=area",
+                "scale=\(outW):\(outH):flags=\(reconstruction)"]
     }
+
 }
 
 enum NuvioAudioOutput: Int, CaseIterable {
@@ -139,12 +141,4 @@ enum NuvioAudioQuality {
         return channels * 100 + codecScore + bitrate
     }
 
-    /// Modest presence-band EQ (not speech isolation) and an opt-in dynamic
-    /// range compressor. Both process decoded PCM, not Atmos object metadata.
-    static func filter(dialogue: Bool, quiet: Bool) -> String {
-        var filters: [String] = []
-        if dialogue { filters.append("equalizer=f=2200:t=o:w=2:g=2") }
-        if quiet { filters.append("acompressor=threshold=0.125:ratio=2.5:attack=20:release=250:makeup=1") }
-        return filters.isEmpty ? "" : "@nuvio-audio:lavfi=[\(filters.joined(separator: ","))]"
-    }
 }

@@ -34,7 +34,9 @@ final class NuvioSpatialAudioSession: NuvioSpatialSession {
     private let language: String?
     private let onReady: () -> Void
     private let onFailure: (String) -> Void
+    private let onBuffering: () -> Void
     private var file: MatroskaFile?
+    private var byteSource: NuvioSpatialBufferedByteSource?
     private var track: MatroskaAudioTrack?
     private var synchronizer: AVSampleBufferRenderSynchronizer?
     private var activator: AtmosOutputActivator?
@@ -46,19 +48,22 @@ final class NuvioSpatialAudioSession: NuvioSpatialSession {
     private var previousMode: AVAudioSession.Mode?
     private var lastCorrection = ProcessInfo.processInfo.systemUptime
     private var lastAudioHealth = ProcessInfo.processInfo.systemUptime
-    private var emptySince: Double?
+    private var bufferPolicy = NuvioSpatialBufferPolicy(now: ProcessInfo.processInfo.systemUptime)
+    private var feedEnded = false
     private(set) var ready = false
     private(set) var running = false
     private(set) var queuedSeconds = 0.0
     var activatorRunning: Bool { activator?.isActive ?? false }
 
     init(url: URL, sourceID: UInt64?, title: String?, language: String?,
-         onReady: @escaping () -> Void, onFailure: @escaping (String) -> Void) {
+         onReady: @escaping () -> Void, onBuffering: @escaping () -> Void,
+         onFailure: @escaping (String) -> Void) {
         self.url = url
         self.sourceID = sourceID
         self.title = title
         self.language = language
         self.onReady = onReady
+        self.onBuffering = onBuffering
         self.onFailure = onFailure
     }
 
@@ -67,16 +72,20 @@ final class NuvioSpatialAudioSession: NuvioSpatialSession {
         let generation = operation
         let start = CMTime(seconds: max(0, second), preferredTimescale: 48000)
         let startedAt = ProcessInfo.processInfo.systemUptime
+        bufferPolicy = NuvioSpatialBufferPolicy(now: startedAt)
         feed = Task { [weak self] in
             guard let self else { return }
             do {
                 let source: MatroskaFile
                 let selected: MatroskaAudioTrack
-                if let file = self.file, let track = self.track {
+                let input: NuvioSpatialBufferedByteSource
+                if let file = self.file, let track = self.track, let existing = self.byteSource {
+                    input = existing
                     source = file
                     selected = track
                 } else {
-                    do { source = try await MatroskaFile.open(HTTPByteSource(url: self.url)) }
+                    input = NuvioSpatialBufferedByteSource(url: self.url)
+                    do { source = try await MatroskaFile.open(input) }
                     catch {
                         guard self.operation == generation, !Task.isCancelled else { return }
                         self.fail("Spatial beta needs a seekable MKV stream with HTTP range support.")
@@ -97,9 +106,15 @@ final class NuvioSpatialAudioSession: NuvioSpatialSession {
                     selected = match
                     guard self.operation == generation, !Task.isCancelled else { return }
                     self.file = source
+                    self.byteSource = input
                     self.track = selected
                 }
                 guard self.operation == generation, !Task.isCancelled else { return }
+                try await input.begin(generation: generation)
+                guard self.operation == generation, !Task.isCancelled else {
+                    await input.cancel(generation: generation)
+                    return
+                }
                 if !self.configuredSession {
                     self.previousMode = AVAudioSession.sharedInstance().mode
                     self.configuredSession = true
@@ -122,6 +137,8 @@ final class NuvioSpatialAudioSession: NuvioSpatialSession {
                     try await audio.enqueue(packet.data, time: packet.time)
                 }
                 try await audio.endOfStream()
+                guard self.operation == generation, !Task.isCancelled else { return }
+                self.feedEnded = true
             } catch {
                 guard self.operation == generation, !Task.isCancelled else { return }
                 NSLog("[NuvioSpatial] TrueHD render failed (%@)", String(describing: type(of: error)))
@@ -145,27 +162,31 @@ final class NuvioSpatialAudioSession: NuvioSpatialSession {
                         self.fail("Apple spatial audio renderer rejected the stream.")
                         return
                     }
-                    if !self.ready && readyToStart && self.queuedSeconds > 0.20 {
+                    let action = self.bufferPolicy.observe(queued: self.queuedSeconds,
+                        rendererReady: readyToStart, running: self.running,
+                        final: self.feedEnded, now: uptime)
+                    switch action {
+                    case .none: break
+                    case .ready:
                         self.ready = true
                         self.lastAudioHealth = uptime
                         self.onReady()
-                    } else if self.running && self.ready {
-                        if self.queuedSeconds < 0.08 {
-                            if self.emptySince == nil { self.emptySince = uptime }
-                            if uptime - (self.emptySince ?? uptime) > 2 {
-                                self.fail("Spatial audio could not keep up with playback.")
-                                return
-                            }
-                        } else {
-                            self.emptySince = nil
-                        }
-                        if uptime - self.lastAudioHealth > 8 && !self.activatorRunning {
-                            self.fail("The native Atmos output activator did not start.")
-                            return
-                        }
+                    case .refill:
+                        self.ready = false
+                        self.suspend()
+                        self.onBuffering()
+                    case .exhausted:
+                        self.fail("Spatial audio repeatedly ran out of buffered audio.")
+                        return
+                    case .timeout:
+                        self.fail("Spatial audio buffer could not refill in time.")
+                        return
                     }
-                }
-                if !self.ready && uptime - startedAt > 25 {
+                    if self.running && self.ready && uptime - self.lastAudioHealth > 8 && !self.activatorRunning {
+                        self.fail("The native Atmos output activator did not start.")
+                        return
+                    }
+                } else if uptime - startedAt > 25 {
                     self.fail("Spatial audio preparation timed out.")
                     return
                 }
@@ -189,10 +210,10 @@ final class NuvioSpatialAudioSession: NuvioSpatialSession {
         case .pause:
             synchronizer.setRate(0, time: time)
             running = false
-            emptySince = nil
+            bufferPolicy.suspendLowWater()
         case .start, .align:
             synchronizer.setRate(1, time: time)
-            if !running { lastAudioHealth = now; emptySince = nil }
+            if !running { lastAudioHealth = now; bufferPolicy.suspendLowWater() }
             running = true
             lastCorrection = now
         }
@@ -202,7 +223,7 @@ final class NuvioSpatialAudioSession: NuvioSpatialSession {
     func suspend() {
         if running { synchronizer?.rate = 0 }
         running = false
-        emptySince = nil
+        bufferPolicy.suspendLowWater()
     }
 
     func cancelPreparation() {
@@ -212,6 +233,7 @@ final class NuvioSpatialAudioSession: NuvioSpatialSession {
     func stop() {
         resetTimeline()
         file = nil
+        byteSource = nil
         track = nil
         if configuredSession, let previousMode {
             // Do not deactivate the session: MPV's PCM output is still alive.
@@ -221,7 +243,11 @@ final class NuvioSpatialAudioSession: NuvioSpatialSession {
     }
 
     private func resetTimeline() {
+        let oldGeneration = operation
         operation += 1
+        if let input = byteSource {
+            Task { await input.cancel(generation: oldGeneration) }
+        }
         synchronizer?.rate = 0
         activator?.detach()
         feed?.cancel()
@@ -234,7 +260,8 @@ final class NuvioSpatialAudioSession: NuvioSpatialSession {
         ready = false
         running = false
         queuedSeconds = 0
-        emptySince = nil
+        feedEnded = false
+        bufferPolicy.suspendLowWater()
     }
 
     private func fail(_ reason: String) {

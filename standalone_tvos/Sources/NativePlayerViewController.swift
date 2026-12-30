@@ -321,6 +321,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
     private var spatialTrackID: String?
     private var spatialMuteInstalled = false
     private var spatialHolding = false
+    private var spatialRefillAwaitingPause = false
     private var spatialResumeAfterHold = false
     private var spatialSeekRecovery = NuvioSpatialSeekRecovery()
     private var spatialMPVSeeking = false
@@ -3900,6 +3901,10 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
                     guard let self, let core, self.core === core,
                           self.spatialOperation == operation else { return }
                     self.finishSpatialPreparation(core)
+                }, onBuffering: { [weak self, weak core] in
+                    guard let self, let core, self.core === core,
+                          self.spatialOperation == operation else { return }
+                    self.holdSpatialForBufferRefill(core)
                 }, onFailure: { [weak self, weak core] reason in
                     guard let self, let core, self.core === core,
                           self.spatialOperation == operation else { return }
@@ -3930,6 +3935,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         // Keep the logical playback hold and its intended resume/pause state;
         // the seek controls still decide the destination.
         spatialPreparationID += 1
+        spatialRefillAwaitingPause = false
         spatialSession?.cancelPreparation()
         spatialPhase = .preparing
         audioSettingsMessage = "Seeking… TrueHD Atmos will rebuffer automatically"
@@ -3954,13 +3960,14 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         if !spatialHolding { spatialResumeAfterHold = !core.isPaused }
         spatialSeekRecovery.reset()
         spatialHolding = true
+        spatialRefillAwaitingPause = false
         session.suspend()
         audioSettingsMessage = "Preparing TrueHD Atmos · playback will continue when ready"
         refreshAudioSettingsRows()
         let operation = spatialOperation
         spatialPreparationID += 1
         let preparationID = spatialPreparationID
-        let timeout: TimeInterval = automaticSpatialAttempt?.activated == false ? 18 : 32
+        let timeout: TimeInterval = automaticSpatialAttempt?.activated == false ? 28 : 32
         DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { [weak self, weak core] in
             guard let self, let core, self.core === core, self.spatialOperation == operation,
                   self.spatialPreparationID == preparationID, self.spatialHolding,
@@ -3984,9 +3991,49 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         }
     }
 
+    /// Keep the existing decoder and range reader alive while both clocks
+    /// pause. A brief data starvation should not discard the Atmos session.
+    private func holdSpatialForBufferRefill(_ core: MpvPlayerCore) {
+        guard spatialPhase == .active, !spatialHolding, spatialSession != nil else { return }
+        if spatialSeekOutstanding {
+            deferSpatialPreparationForSeek()
+            return
+        }
+        spatialPhase = .preparing
+        spatialHolding = true
+        spatialResumeAfterHold = !core.isPaused
+        spatialRefillAwaitingPause = true
+        spatialPreparationID += 1
+        let preparationID = spatialPreparationID
+        let operation = spatialOperation
+        audioSettingsMessage = "Buffering TrueHD Atmos · playback will resume automatically"
+        refreshAudioSettingsRows()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 18) { [weak self, weak core] in
+            guard let self, let core, self.core === core, self.spatialOperation == operation,
+                  self.spatialPreparationID == preparationID, self.spatialHolding,
+                  !self.spatialSeekRecovery.pending else { return }
+            self.failSpatialAudio(message: "TrueHD Atmos could not refill its audio buffer.")
+        }
+        core.setPropertyAsync("pause", value: "yes") { [weak self, weak core] result in
+            guard let self, let core, self.core === core, self.spatialOperation == operation,
+                  self.spatialPreparationID == preparationID, self.spatialHolding,
+                  !self.spatialSeekRecovery.pending else { return }
+            if self.spatialSeekOutstanding {
+                self.deferSpatialPreparationForSeek()
+                return
+            }
+            self.spatialRefillAwaitingPause = false
+            if case .failure = result {
+                self.failSpatialAudio(message: "Could not pause video to refill spatial audio.")
+                return
+            }
+            if self.spatialSession?.ready == true { self.finishSpatialPreparation(core) }
+        }
+    }
+
     private func finishSpatialPreparation(_ core: MpvPlayerCore) {
         guard spatialHolding, spatialPhase == .preparing, spatialSession?.ready == true,
-              !spatialSeekRecovery.pending else { return }
+              !spatialRefillAwaitingPause, !spatialSeekRecovery.pending else { return }
         if spatialSeekOutstanding {
             deferSpatialPreparationForSeek()
             return
@@ -4045,6 +4092,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         spatialTrackID = nil
         spatialSeekRecovery.reset()
         spatialPreparationID += 1
+        spatialRefillAwaitingPause = false
         spatialHolding = false
         spatialResumeAfterHold = false
         if spatialMuteInstalled {

@@ -98,3 +98,64 @@ struct NuvioSpatialSeekRecovery {
         restartAfter = 0
     }
 }
+
+/// Native AVFoundation may stop accepting packets while paused. Prefer a
+/// meaningful pre-roll, but allow a stable, renderer-ready capacity plateau.
+/// A short underrun pauses both clocks and refills the same renderer. Only a
+/// persistent stall or repeated underruns warrants the existing fallback.
+struct NuvioSpatialBufferPolicy {
+    enum Action: Equatable { case none, ready, refill, exhausted, timeout }
+    private(set) var priming = true
+    private var primingSince: Double
+    private var lastGrowth: Double
+    private var highWater = 0.0
+    private var lowSince: Double?
+    private var refillTimes: [Double] = []
+    private var recovering = false
+
+    init(now: Double) {
+        primingSince = now
+        lastGrowth = now
+    }
+
+    mutating func suspendLowWater() { lowSince = nil }
+
+    mutating func observe(queued: Double, rendererReady: Bool, running: Bool,
+                          final: Bool, now: Double) -> Action {
+        let ahead = queued.isFinite ? max(0, queued) : 0
+        if priming {
+            if ahead > highWater + 0.04 {
+                highWater = ahead
+                lastGrowth = now
+            }
+            let plateau = ahead >= 0.40 && now - lastGrowth >= 1.2
+            // The end of a very short remaining clip need not fill a normal
+            // startup buffer; endOfStream has already flushed the encoder.
+            if (rendererReady && (ahead >= 1.5 || plateau)) || (final && ahead > 0.05) {
+                priming = false
+                recovering = false
+                lowSince = nil
+                return .ready
+            }
+            if now - primingSince >= (recovering ? 15 : 25) { return .timeout }
+            return .none
+        }
+        // A drained final queue is natural at EOF, not network starvation.
+        guard running, !final, ahead < 0.18 else {
+            lowSince = nil
+            return .none
+        }
+        if lowSince == nil { lowSince = now }
+        guard now - (lowSince ?? now) >= 0.4 else { return .none }
+        refillTimes.removeAll { now - $0 >= 60 }
+        guard refillTimes.count < 3 else { return .exhausted }
+        refillTimes.append(now)
+        priming = true
+        recovering = true
+        primingSince = now
+        lastGrowth = now
+        highWater = 0
+        lowSince = nil
+        return .refill
+    }
+}

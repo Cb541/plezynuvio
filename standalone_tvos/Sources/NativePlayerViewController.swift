@@ -318,6 +318,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
     private var spatialSession: (any NuvioSpatialSession)?
     private var spatialOperation = 0
     private var spatialPreparationID = 0
+    private var spatialActivatedOnce = false
     private var spatialTrackID: String?
     private var spatialMuteInstalled = false
     /// The sidecar renders the original selected audio. MPV is video-only
@@ -443,6 +444,13 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
     private var choiceIndex = 0
     private var trackRefreshID = 0
     private var infoRows: [String] = []
+    private var infoVideoRows: [String] = []
+    private var infoVideoBitrate = "Not reported"
+    private var infoValues: [String: String] = [:]
+    private var infoAudioPage = false
+    private var infoLoadedMode = ""
+    private var infoLoadSerial = 0
+    private var infoLastRefresh: TimeInterval = 0
     private var seekCommitTimer: Timer?
     // MPV takes time to acknowledge a remote keyframe seek. Pin the most
     // recently committed target while it catches up so another swipe cannot
@@ -2581,6 +2589,8 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
             } else if toolPanel == .audio, trackChoices.indices.contains(choiceIndex),
                       trackChoices[choiceIndex].id.hasPrefix("setting-") {
                 changeAudioSetting(trackChoices[choiceIndex].id, direction: direction)
+            } else if toolPanel == .info {
+                if infoAudioPage != (direction > 0) { toggleMediaAudioDetails() }
             } else if toolPanel == .none {
                 if targetSeconds != nil || previewIsVisible || lockedSeekDirection != 0 {
                     // Preview takes priority over toolbar focus. A short click
@@ -2646,7 +2656,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
             } else if toolPanel == .audio || toolPanel == .subtitles {
                 chooseSelectedTrack()
             } else if toolPanel == .info {
-                closeToolPanel()
+                toggleMediaAudioDetails()
             } else if lockedSeekDirection != 0 {
                 // Seek confirmation outranks toolbar focus on the same click.
                 finishLockedSeek(commit: true, resumeWhenCommitted: true)
@@ -2880,6 +2890,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         committedSeekTarget = dest
         committedSeekDate = Date()
         deferSpatialPreparationForSeek()
+        holdSpatialForCommittedSeek(core, resume: false)
         core.command(["seek", String(format: "%.3f", dest), "absolute"])
         refreshLabels()
     }
@@ -3086,9 +3097,12 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         stopShowingThumbnail(resumeAfterRestore: shouldResume)
         PlayerStartupDiagnostics.clear()
         if shouldResume && !wasUsingMainDecoder {
-            if spatialHolding { spatialResumeAfterHold = true }
-            core?.setProperty("pause", value: "no")
-            playing = true
+            if spatialHolding && spatialPhase != .off {
+                spatialResumeAfterHold = true
+            } else {
+                core?.setProperty("pause", value: "no")
+                playing = true
+            }
         }
         refreshLabels()
     }
@@ -3189,6 +3203,12 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         let request = trackRefreshID
         if toolbarIndex == 2 {
             toolPanel = .info
+            infoAudioPage = false
+            infoVideoRows = []
+            infoValues = [:]
+            infoVideoBitrate = "Not reported"
+            infoLoadedMode = ""
+            infoLastRefresh = 0
             infoRows = ["Reading file properties…"]
             renderTrackPanel()
             loadMediaInfo(request: request)
@@ -3210,9 +3230,10 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
     private func renderTrackPanel() {
         picturePanel.isHidden = true
         trackPanel.isHidden = false
-        trackFooter.isHidden = toolPanel != .audio
+        trackFooter.isHidden = toolPanel != .audio && toolPanel != .info
         if toolPanel == .info {
-            trackTitle.text = "File information"
+            trackTitle.text = infoAudioPage ? "Audio details" : "File information"
+            trackFooter.text = mediaInfoFooter
             for i in trackLabels.indices {
                 trackRowViews[i].isHidden = i >= infoRows.count
                 trackRowViews[i].backgroundColor = .clear
@@ -3323,8 +3344,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         }
         if spatialPhase == .active {
             if !audioSettingsMessage.isEmpty { return audioSettingsMessage }
-            let activator = spatialSession?.activatorRunning == true ? "Atmos output requested" : "Awaiting audio output"
-            return "TrueHD spatial audio · 7.1.4 APAC (lossy) · " + activator + ". Verify height effects on soundbar."
+            return "TrueHD spatial audio · 7.1.4 APAC (lossy) · " + spatialOutputStatus + ". Verify the receiver format on your soundbar."
         }
         if audioSettingsBusy || audioTrackChangeBusy || audioMixBusy { return audioSettingsMessage.isEmpty ? "Applying audio settings…" : audioSettingsMessage }
         if !audioSettingsMessage.isEmpty {
@@ -3388,6 +3408,21 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
             return rows
         case .diagnostics:
             let route = session.currentRoute.outputs.map { $0.portName }.joined(separator: ", ")
+            if spatialPhase != .off {
+                let actual = mediaAudioLines(values: [:])
+                var spatialRows = [
+                    setting("back", "‹ Audio"),
+                    setting("speakers", "Speaker test"),
+                    setting("refreshdiagnostics", "Refresh measurements")
+                ]
+                spatialRows += actual.details.map { setting("message", $0) }
+                spatialRows.append(setting("message", "Audio route", route.isEmpty ? "Not reported" : route))
+                spatialRows.append(setting("message", "MPV decoder", spatialPCMDisabled ? "Video-only" : "Muted PCM"))
+                if let failure = spatialLastFailure {
+                    spatialRows.append(setting("message", "Last TrueHD fallback", failure))
+                }
+                return spatialRows
+            }
             var rows = [
                 setting("back", "‹ Audio"),
                 setting("speakers", "Speaker test", "›"),
@@ -3881,7 +3916,10 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
             ("id", "current-tracks/audio/id"), ("aid", "aid"),
             ("codec", "current-tracks/audio/codec"), ("codecName", "audio-codec-name"),
             ("sourceID", "current-tracks/audio/src-id"), ("title", "current-tracks/audio/title"),
-            ("language", "current-tracks/audio/lang"), ("mute", "mute")
+            ("language", "current-tracks/audio/lang"), ("mute", "mute"),
+            ("inputRate", "audio-params/samplerate"), ("layout", "audio-params/hr-channels"),
+            ("demuxChannels", "current-tracks/audio/demux-channel-count"),
+            ("demuxBitrate", "current-tracks/audio/demux-bitrate")
         ]
         var values = [String: String]()
         let group = DispatchGroup()
@@ -3913,6 +3951,9 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
             self.spatialTrackID = id
             self.audioProperties["codec"] = codec
             self.audioProperties["trackID"] = id
+            for key in ["title", "language", "inputRate", "layout", "demuxChannels", "demuxBitrate"] {
+                if let value = values[key] { self.audioProperties[key] = value }
+            }
             self.limitSpatialVideoReadAhead(core, operation: operation)
             self.spatialSession = NuvioSpatialAudioSession(url: url,
                 sourceID: values["sourceID"].flatMap { UInt64($0) },
@@ -3946,6 +3987,20 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
             lockedSeekDirection != 0 || isTouchScrubbing
     }
 
+    /// Hold the real video at the committed destination while TrueHD is
+    /// re-primed. Preserve the viewer's play/pause intent across rapid skips.
+    /// Thumbnail preview movement alone never installs this hold.
+    private func holdSpatialForCommittedSeek(_ core: MpvPlayerCore, resume: Bool) {
+        guard spatialPhase != .off else { return }
+        if !spatialHolding {
+            spatialResumeAfterHold = resume || !core.isPaused
+            spatialHolding = true
+        } else if resume {
+            spatialResumeAfterHold = true
+        }
+        core.setProperty("pause", value: "yes")
+    }
+
     private func deferSpatialPreparationForSeek() {
         guard spatialPhase != .off else { return }
         let first = spatialSeekRecovery.interrupt(now: ProcessInfo.processInfo.systemUptime)
@@ -3974,6 +4029,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         } else if spatialHolding {
             return
         }
+        let fastSeek = spatialSeekRecovery.pending && spatialActivatedOnce
         spatialPhase = .preparing
         // An interrupted hold remembers whether the viewer was playing before
         // preparation. Do not mistake our own pause for the user's intention.
@@ -3982,7 +4038,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         spatialHolding = true
         spatialRefillAwaitingPause = false
         session.suspend()
-        audioSettingsMessage = "Preparing TrueHD Atmos · playback will continue when ready"
+        audioSettingsMessage = fastSeek ? "Resuming TrueHD Atmos after seek…" : "Preparing TrueHD Atmos · playback will continue when ready"
         refreshAudioSettingsRows()
         let operation = spatialOperation
         spatialPreparationID += 1
@@ -4006,7 +4062,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
                 self.failSpatialAudio(message: "Could not pause video for spatial synchronization.")
                 return
             }
-            self.prepareSpatialVideoOnly(core, operation: operation, preparationID: preparationID)
+            self.prepareSpatialVideoOnly(core, operation: operation, preparationID: preparationID, fastSeek: fastSeek)
         }
     }
 
@@ -4025,7 +4081,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         }
     }
 
-    private func prepareSpatialVideoOnly(_ core: MpvPlayerCore, operation: Int, preparationID: Int) {
+    private func prepareSpatialVideoOnly(_ core: MpvPlayerCore, operation: Int, preparationID: Int, fastSeek: Bool) {
         func begin() {
             guard self.core === core, self.spatialOperation == operation,
                   self.spatialPreparationID == preparationID, self.spatialHolding,
@@ -4035,7 +4091,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
                 return
             }
             let position = NuvioSpatialAudioPolicy.presentationTime(video: core.timePos, delayMs: self.audioDelayMs)
-            self.spatialSession?.prepare(at: position)
+            self.spatialSession?.prepare(at: position, fastSeek: fastSeek)
         }
         if spatialPCMDisabled { begin(); return }
         // Mute before changing aid. Keep the original track ID and restore
@@ -4121,6 +4177,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
             self.spatialHolding = false
             self.spatialResumeAfterHold = false
             self.spatialPhase = .active
+            self.spatialActivatedOnce = true
             self.automaticSpatialAttempt?.activated = true
             self.audioSettingsMessage = ""
             if resume {
@@ -4159,6 +4216,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         spatialSession?.stop()
         spatialSession = nil
         spatialPhase = .off
+        spatialActivatedOnce = false
         // Restore the original selected track BEFORE unmuting or attempting
         // the DD+ fallback. Commands share MPV's serial property queue.
         if spatialPCMDisabled, let id = spatialTrackID {
@@ -4683,8 +4741,142 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         }
     }
 
+    // File Information reports the audio engine actually in use, including
+    // the separate Apple spatial renderer while MPV is deliberately video-only.
+    private var spatialOutputStatus: String {
+        guard spatialPhase != .off else { return "Off" }
+        guard spatialPhase == .active, let session = spatialSession else { return "Preparing / buffering" }
+        return NuvioAudioInformation.spatialStatus(ready: session.ready, running: session.running,
+            renderer: session.rendererState, activator: session.activatorRunning)
+    }
+
+    private var mediaAudioModeKey: String {
+        "\(spatialPhase)-\(spatialTrackID ?? "")-\(spatialPCMDisabled)-\(nativeDolbyRequested)-\(nativeDolbyVerified)"
+    }
+
+    private var mediaInfoFooter: String {
+        if infoAudioPage {
+            let route = AVAudioSession.sharedInstance().currentRoute.outputs.map { $0.portName }.joined(separator: ", ")
+            let note = spatialPhase != .off || nativeDolbyRequested
+                ? "Receiver format: check the soundbar." : "Decoded audio output."
+            return (route.isEmpty ? "" : "Route: " + route + " · ") + note + "\nSelect / Left: file information · Back: close"
+        }
+        let status = spatialPhase != .off ? spatialOutputStatus :
+            (nativeDolbyRequested ? (nativeDolbyVerified ? "Native DD+ negotiated" : "Negotiating DD+") :
+                (spatialLastFailure == nil ? "Decoded PCM" : "PCM fallback"))
+        return status + "\nSelect / Right: detailed audio"
+    }
+
+    private func toggleMediaAudioDetails() {
+        guard toolPanel == .info else { return }
+        infoAudioPage.toggle()
+        updateMediaInfoRows()
+        renderTrackPanel()
+        showPanel()
+    }
+
+    private func refreshOpenMediaInformation() {
+        guard toolPanel == .info else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - infoLastRefresh >= 0.8 else { return }
+        infoLastRefresh = now
+        if infoLoadedMode != mediaAudioModeKey {
+            loadMediaInfo(request: trackRefreshID)
+        } else if !infoVideoRows.isEmpty {
+            updateMediaInfoRows()
+            renderTrackPanel()
+        }
+    }
+
+    private func mediaAudioLines(values: [String: String]) -> (source: String, output: String, details: [String]) {
+        let spatial = spatialPhase != .off
+        let sourceInfo = spatial ? spatialSession?.sourceInfo : nil
+        let outputInfo = spatial ? spatialSession?.outputInfo : nil
+        func nonempty(_ strings: String?...) -> String? {
+            strings.compactMap { $0 }.first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        }
+        // Once the MPV decoder is off, its current-tracks and audio-params
+        // properties intentionally disappear. Use the matched MKV track or
+        // the metadata captured before switching, never the silent PCM path.
+        let sourceCodec = NuvioAudioInformation.codec(spatial ?
+            nonempty(sourceInfo?.codec, audioProperties["codec"], "TrueHD") :
+            nonempty(values["Audio codec short"], values["Audio codec"]))
+        let sourceLayout = spatial ?
+            (sourceInfo.map { $0.channels > 0 ? "\($0.channels) ch" : "Channels not reported" } ??
+                nonempty(audioProperties["layout"], audioProperties["demuxChannels"]) ?? "Channels pending") :
+            (nonempty(values["Audio in"], values["Audio in raw"]) ?? "Channels not reported")
+        let inputRate = spatial ? (sourceInfo?.sampleRate ?? Double(audioProperties["inputRate"] ?? "")) :
+            Double(values["Audio source rate"] ?? "")
+        let source = [sourceCodec, sourceLayout, NuvioAudioInformation.sampleRate(inputRate)].joined(separator: " · ")
+        let name = spatial ? nonempty(sourceInfo?.title, audioProperties["title"]) : nonempty(values["Audio track"])
+        let language = spatial ? nonempty(sourceInfo?.language, audioProperties["language"]) : nonempty(values["Audio language"])
+        let track = [language, name].compactMap { $0 }.joined(separator: " · ")
+        let sourceBitrate = spatial ? Double(audioProperties["demuxBitrate"] ?? "") : Double(values["Audio bitrate"] ?? "")
+        let estimated = spatial ? spatialSession?.sourceBitrateEstimate : nil
+        let sourceBitrateText = (sourceBitrate ?? 0) > 0 ? NuvioAudioInformation.bitrate(sourceBitrate) :
+            (estimated.map { "~" + NuvioAudioInformation.bitrate($0) + " (estimate)" } ?? "Not reported")
+        if spatial {
+            let output = outputInfo.map {
+                "TrueHD Atmos · " + $0.layout + " APAC · " + NuvioAudioInformation.sampleRate(Double($0.sampleRate))
+            } ?? "TrueHD Atmos · preparing"
+            let targetRate = outputInfo.map {
+                NuvioAudioInformation.bitrate(Double($0.targetBitrate)) + " target · lossy APAC"
+            } ?? "Preparing encoder"
+            let buffered = String(format: "%.1f s rendered · %.1f s read-ahead",
+                spatialSession?.queuedSeconds ?? 0, spatialSession?.compressedSeconds ?? 0)
+            let clockDelta: String?
+            if let session = spatialSession, session.running, let delta = session.clockDeltaMs {
+                clockDelta = String(format: "%+.0f ms (estimated)", delta)
+            } else { clockDelta = nil }
+            return (source, output, [
+                "Source  " + source,
+                "Track   " + (track.isEmpty ? "Matched TrueHD track" : track),
+                "Source bitrate  " + sourceBitrateText,
+                "Output  " + (outputInfo.map { "\($0.layout) APAC · \($0.channels) ch · " + NuvioAudioInformation.sampleRate(Double($0.sampleRate)) } ?? "Preparing"),
+                "Encoding  " + targetRate,
+                "Status  " + spatialOutputStatus,
+                "Buffers  " + buffered,
+                "Clock delta  " + (clockDelta ?? "Not measuring")
+            ])
+        }
+        let driver = nonempty(values["Audio driver"]) ?? "Not reported"
+        let format = nonempty(values["Audio format"]) ?? "Not reported"
+        let layout = nonempty(values["Audio out"], values["Audio out raw"]) ?? "Layout not reported"
+        let sample = NuvioAudioInformation.sampleRate(Double(values["Audio rate"] ?? ""))
+        let output = nativeDolbyRequested ?
+            (nativeDolbyVerified ? "Native Dolby Digital Plus · negotiated" : "Native Dolby Digital Plus · checking") :
+            "Decoded PCM · " + layout + " · " + sample
+        let status = nativeDolbyRequested ?
+            (nativeDolbyVerified ? "DD+ transport verified; Atmos depends on track" : "Checking native transport") :
+            (spatialLastFailure.map { "TrueHD fallback: " + $0 } ?? "Decoded PCM")
+        return (source, output, [
+            "Source  " + source,
+            "Track   " + (track.isEmpty ? "Not reported" : track),
+            "Source bitrate  " + sourceBitrateText,
+            "Output  " + output,
+            "Output layout  " + layout + " · " + sample,
+            "Driver  " + driver + " · " + format,
+            "Status  " + status,
+            "PCM effects  " + (audioEffectsProtected ? "Bypassed" : (activeAudioFilter.isEmpty ? "Off" : "Active"))
+        ])
+    }
+
+    private func updateMediaInfoRows() {
+        guard !infoVideoRows.isEmpty else { return }
+        let audio = mediaAudioLines(values: infoValues)
+        if infoAudioPage { infoRows = audio.details }
+        else {
+            infoRows = infoVideoRows + ["Audio   " + audio.source, "Output  " + audio.output,
+                                        "Bitrate " + infoVideoBitrate]
+        }
+    }
+
     private func loadMediaInfo(request: Int) {
         guard let core else { return }
+        let mode = mediaAudioModeKey
+        infoLoadedMode = mode
+        infoLoadSerial += 1
+        let serial = infoLoadSerial
         let keys: [(String, String)] = [
             ("Video codec", "video-codec"),
             ("Video format", "video-format"),
@@ -4692,9 +4884,18 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
             ("Height", "video-params/h"),
             ("Frame rate", "container-fps"),
             ("Audio codec", "audio-codec-name"),
-            ("Audio in", "audio-params/channels"),
-            ("Audio out", "audio-out-params/channels"),
+            ("Audio codec short", "current-tracks/audio/codec"),
+            ("Audio in", "audio-params/hr-channels"),
+            ("Audio in raw", "audio-params/channels"),
+            ("Audio source rate", "audio-params/samplerate"),
+            ("Audio track", "current-tracks/audio/title"),
+            ("Audio language", "current-tracks/audio/lang"),
+            ("Audio bitrate", "current-tracks/audio/demux-bitrate"),
+            ("Audio out", "audio-out-params/hr-channels"),
+            ("Audio out raw", "audio-out-params/channels"),
             ("Audio rate", "audio-out-params/samplerate"),
+            ("Audio driver", "current-ao"),
+            ("Audio format", "audio-out-params/format"),
             ("Dolby Vision", "current-tracks/video/dolby-vision-profile"),
             ("HDR transfer", "video-params/gamma"),
             ("HDR primaries", "video-params/primaries"),
@@ -4713,7 +4914,8 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         }
         group.notify(queue: .main) { [weak self, weak core] in
             guard let self, let core, self.core === core,
-                  self.trackRefreshID == request, self.toolPanel == .info else { return }
+                  self.trackRefreshID == request, self.toolPanel == .info,
+                  self.mediaAudioModeKey == mode, self.infoLoadedMode == mode, self.infoLoadSerial == serial else { return }
             let width = values["Width"] ?? "?"
             let height = values["Height"] ?? "?"
             let fps = Double(values["Frame rate"] ?? "").map { String(format: "%.3f fps", $0) } ?? "Unknown"
@@ -4771,16 +4973,16 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
             } else {
                 bitrate = "Unknown"
             }
-            self.infoRows = [
+            self.infoVideoRows = [
                 "Video   " + (values["Video codec"] ?? "Unknown") + " · " + (values["Video format"] ?? "Unknown"),
                 "Size    " + width + " × " + height,
                 "Rate    " + fps,
                 "DV      " + dv,
-                "HDR     " + hdr,
-                "Audio   " + (values["Audio codec"] ?? "Unknown") + " · " + (values["Audio in"] ?? "?"),
-                "PCM out  " + (values["Audio out"] ?? "?") + " · " + (values["Audio rate"] ?? "?") + " Hz",
-                "Bitrate " + bitrate
+                "HDR     " + hdr
             ]
+            self.infoVideoBitrate = bitrate
+            self.infoValues = values
+            self.updateMediaInfoRows()
             self.renderTrackPanel()
         }
     }
@@ -4862,6 +5064,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         guard let seconds = targetSeconds, let seekCore = core else { return }
         if resumeAfter && spatialHolding { spatialResumeAfterHold = true }
         deferSpatialPreparationForSeek()
+        holdSpatialForCommittedSeek(seekCore, resume: resumeAfter)
 
         currentSeconds = seconds
         committedSeekTarget = seconds
@@ -4929,9 +5132,15 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
                 // thumbnail operation; don't leave a false crash marker.
                 PlayerStartupDiagnostics.clear()
                 if resumeAfter {
-                    seekCore.setProperty("pause", value: "no")
-                    self.playing = true
-                    self.showPanel()
+                    if self.spatialHolding && self.spatialPhase != .off {
+                        // The spatial preparation will resume both clocks
+                        // after the lightweight seek pre-roll is ready.
+                        self.spatialResumeAfterHold = true
+                    } else {
+                        seekCore.setProperty("pause", value: "no")
+                        self.playing = true
+                        self.showPanel()
+                    }
                 }
             }
         }
@@ -5332,10 +5541,13 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         frozenVideo.isHidden = true
         frozenVideo.image = nil
         if resume {
-            if spatialHolding { spatialResumeAfterHold = true }
-            core?.setProperty("pause", value: "no")
-            playing = true
-            showPanel()
+            if spatialHolding && spatialPhase != .off {
+                spatialResumeAfterHold = true
+            } else {
+                core?.setProperty("pause", value: "no")
+                playing = true
+                showPanel()
+            }
         }
     }
 
@@ -5512,7 +5724,6 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
     }
 
     @objc private func refreshClock() {
-        refreshSpatialAudio()
         if resumeButton.isHidden, core != nil,
            !isPreparingPlayback, !waitingForFirstFrame,
            Date().timeIntervalSince(lastHistorySnapshot) >= 5 {
@@ -5559,6 +5770,8 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
                 currentSeconds = actual
             }
         }
+        refreshSpatialAudio()
+        refreshOpenMediaInformation()
         refreshIntroOffer()
         // Feed the active media timestamp into the renderer's decoded-frame
         // tap. Conversion runs on a private GPU queue and JPEGs write on the

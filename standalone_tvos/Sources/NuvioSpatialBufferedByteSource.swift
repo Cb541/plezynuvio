@@ -9,6 +9,15 @@ actor NuvioSpatialBufferedByteSource: MediaByteSource {
     private let upstream: NuvioSpatialHTTPRangeReader
     private var windowSize: Int64 = 8 * 1024 * 1024
     private let minimumWindow: Int64 = 2 * 1024 * 1024
+    private var quickWindows = 0
+    private var preferredWindow: Int64 {
+        // A near-immediate seek should not wait for a whole 8 MiB range
+        // before the first audio packet can be passed to the decoder.
+        min(windowSize, quickWindows >= 2 ? minimumWindow :
+                (quickWindows == 1 ? minimumWindow * 2 : windowSize))
+    }
+
+    private func advanceQuickWindow() { quickWindows = max(0, quickWindows - 1) }
     private var size: Int64?
     private var latestGeneration = 0
     private var activeGeneration: Int?
@@ -85,12 +94,13 @@ actor NuvioSpatialBufferedByteSource: MediaByteSource {
         return result.total
     }
 
-    func begin(generation: Int) throws {
+    func begin(generation: Int, fastSeek: Bool) throws {
         try Task.checkCancellation()
         guard generation > latestGeneration else { throw CancellationError() }
         latestGeneration = generation
         clear()
         activeGeneration = generation
+        quickWindows = fastSeek ? 2 : 0
     }
 
     func cancel(generation: Int) {
@@ -121,7 +131,7 @@ actor NuvioSpatialBufferedByteSource: MediaByteSource {
 
     private func startPrefetch(after end: Int64, length: Int64) {
         guard end < length, pending == nil else { return }
-        let range = end..<(end + min(windowSize, length - end))
+        let range = end..<(end + min(preferredWindow, length - end))
         let source = upstream
         pending = (range, Task.detached(priority: .userInitiated) {
             try await source.read(range)
@@ -152,6 +162,7 @@ actor NuvioSpatialBufferedByteSource: MediaByteSource {
                 let data = try checked(response)
                 guard data.count == next.range.count else { throw NuvioSpatialRangeIssue.shortRead }
                 current = (next.range, data)
+                advanceQuickWindow()
                 startPrefetch(after: next.range.upperBound, length: length)
                 return slice(data, from: next.range, for: requested)
             } catch let issue as NuvioSpatialRangeIssue {
@@ -168,12 +179,13 @@ actor NuvioSpatialBufferedByteSource: MediaByteSource {
         pending?.task.cancel()
         pending = nil
         current = nil
-        let expanded = requested.lowerBound..<(requested.lowerBound + min(windowSize, length - requested.lowerBound))
+        let expanded = requested.lowerBound..<(requested.lowerBound + min(preferredWindow, length - requested.lowerBound))
         if contains(expanded, requested) && expanded != requested {
             do {
                 let data = try await fetch(expanded, retries: 0, generation: generation).data
                 try check(generation)
                 current = (expanded, data)
+                advanceQuickWindow()
                 startPrefetch(after: expanded.upperBound, length: length)
                 return slice(data, from: expanded, for: requested)
             } catch let issue as NuvioSpatialRangeIssue {
@@ -186,6 +198,7 @@ actor NuvioSpatialBufferedByteSource: MediaByteSource {
         try check(generation)
         // Continue in a smaller window after a host rejects large ranges.
         current = (requested, exact)
+        advanceQuickWindow()
         if requested.count <= Int(windowSize) {
             startPrefetch(after: requested.upperBound, length: length)
         }

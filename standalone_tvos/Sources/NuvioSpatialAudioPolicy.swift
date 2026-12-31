@@ -78,7 +78,7 @@ enum NuvioSpatialAudioPolicy {
 struct NuvioSpatialSeekRecovery {
     private(set) var pending = false
     private var restartAfter: Double = 0
-    static let settleInterval: Double = 0.45
+    static let settleInterval: Double = 0.18
 
     /// True only for the first interruption in a seek burst. Later events
     /// extend the quiet period without repeatedly tearing down the renderer.
@@ -113,8 +113,10 @@ struct NuvioSpatialBufferPolicy {
     private var lowSince: Double?
     private var refillTimes: [Double] = []
     private var recovering = false
+    private let fastSeek: Bool
 
-    init(now: Double) {
+    init(now: Double, fastSeek: Bool = false) {
+        self.fastSeek = fastSeek
         primingSince = now
         lastGrowth = now
     }
@@ -130,15 +132,20 @@ struct NuvioSpatialBufferPolicy {
                 highWater = ahead
                 lastGrowth = now
             }
-            let plateau = ahead >= 0.35 && now - lastGrowth >= 1.2
+            // Only an explicit seek after a proven playback session uses
+            // the lighter pre-roll. Initial startup and starvation refill
+            // retain their more conservative targets.
+            let quick = fastSeek && !recovering
+            let plateau = ahead >= 0.35 && now - lastGrowth >= (quick ? 0.55 : 1.2)
+            let renderTarget = quick ? 0.90 : 2.50
             // A native output queue is often capped below our desired render
             // target. The independent compressed reservoir supplies it even
             // while the decoder is blocked on the native queue.
             let reservoirReady = producerEnded || reservoirFull ||
-                compressedAhead >= (recovering ? 7.0 : 5.0)
+                compressedAhead >= (recovering ? 7.0 : (quick ? 2.0 : 5.0))
             // The end of a very short remaining clip need not fill a normal
             // startup buffer; endOfStream has already flushed the encoder.
-            if (reservoirReady && rendererReady && (ahead >= 2.5 || plateau)) ||
+            if (reservoirReady && rendererReady && (ahead >= renderTarget || plateau)) ||
                 (final && ahead > 0.05) {
                 playbackHighWater = ahead
                 priming = false
@@ -272,5 +279,62 @@ struct NuvioSpatialContentRange: Equatable, Sendable {
               first == requested.lowerBound, first < total, last >= first,
               last <= min(requested.upperBound, total) - 1 else { return nil }
         return Self(range: first..<(last + 1), total: total)
+    }
+}
+
+/// The container's selected track, independent of MPV's disabled audio decoder.
+struct NuvioSpatialSourceInfo: Equatable {
+    let codec: String
+    let trackNumber: UInt64
+    let channels: Int
+    let sampleRate: Double
+    let title: String?
+    let language: String?
+}
+
+/// Encoder settings: not a measurement of the receiver's negotiated HDMI format.
+struct NuvioSpatialOutputInfo: Equatable {
+    let layout: String
+    let channels: Int
+    let sampleRate: Int
+    let targetBitrate: Int
+}
+
+enum NuvioSpatialRendererState: Equatable {
+    case idle, waiting, rendering, failed
+}
+
+enum NuvioAudioInformation {
+    static func codec(_ raw: String?) -> String {
+        guard let raw, !raw.isEmpty else { return "Not reported" }
+        let codec = raw.lowercased().replacingOccurrences(of: "-", with: "").replacingOccurrences(of: " ", with: "")
+        if codec.contains("truehd") { return "Dolby TrueHD" }
+        if codec.contains("eac3") || codec.contains("dolbydigitalplus") { return "Dolby Digital Plus (E-AC-3)" }
+        if codec.contains("ac3") || codec.contains("dolbydigital") { return "Dolby Digital (AC-3)" }
+        if codec.contains("dtshd") { return "DTS-HD" }
+        if codec.contains("dts") { return "DTS" }
+        if codec.contains("aac") { return "AAC" }
+        if codec.contains("flac") { return "FLAC" }
+        return raw
+    }
+
+    static func sampleRate(_ rate: Double?) -> String {
+        guard let rate, rate.isFinite, rate > 0 else { return "Rate not reported" }
+        let khz = rate / 1000
+        return khz.rounded() == khz ? String(format: "%.0f kHz", khz) : String(format: "%.1f kHz", khz)
+    }
+
+    static func bitrate(_ rate: Double?) -> String {
+        guard let rate, rate.isFinite, rate > 0 else { return "Not reported" }
+        return rate >= 1_000_000 ? String(format: "%.2f Mbps", rate / 1_000_000) : String(format: "%.0f kbps", rate / 1000)
+    }
+
+    static func spatialStatus(ready: Bool, running: Bool, renderer: NuvioSpatialRendererState,
+                              activator: Bool) -> String {
+        if renderer == .failed { return "Renderer failed" }
+        if !ready { return "Preparing / buffering" }
+        if !running { return "Ready · paused" }
+        if renderer != .rendering { return "Waiting for audio renderer" }
+        return activator ? "Rendering · Atmos activator active" : "Rendering · Atmos activation pending"
     }
 }

@@ -210,3 +210,67 @@ struct NuvioSpatialBatcher {
         return pending
     }
 }
+
+/// Only validated byte ranges enter the Matroska parser. Never put a media
+/// URL, CDN hostname, headers or signed token in audio settings or logs.
+enum NuvioSpatialRangeIssue: Error, Equatable, Sendable {
+    case http(Int), network, invalidRange, shortRead, resourceChanged
+
+    var retryable: Bool {
+        switch self {
+        case .http(let status): return status == 408 || status == 425 || status == 429 || (500...599).contains(status)
+        case .network, .shortRead: return true
+        case .invalidRange, .resourceChanged: return false
+        }
+    }
+
+    var terminal: Bool {
+        switch self {
+        case .http(401), .http(403), .http(404), .http(410), .resourceChanged: return true
+        default: return false
+        }
+    }
+
+    var message: String {
+        switch self {
+        case .http(401), .http(403):
+            return "TrueHD stream access expired or was denied. Reopen the stream to get a fresh link."
+        case .http(404), .http(410):
+            return "TrueHD stream link is no longer available. Reopen the stream."
+        case .http(200):
+            return "The server returned a full file instead of a byte range. Choose a seekable MKV stream."
+        case .http(416):
+            return "The server rejected the requested TrueHD byte range. Reopen the stream."
+        case .http(429):
+            return "The media server is rate-limiting TrueHD requests."
+        case .http(let status):
+            return "The media server rejected a TrueHD request (HTTP \(status))."
+        case .network:
+            return "The TrueHD audio connection timed out or was interrupted."
+        case .invalidRange:
+            return "The server returned an invalid byte range for TrueHD audio."
+        case .shortRead:
+            return "The TrueHD byte range was incomplete after retrying."
+        case .resourceChanged:
+            return "The stream changed while TrueHD was playing. Reopen the stream."
+        }
+    }
+}
+
+struct NuvioSpatialContentRange: Equatable, Sendable {
+    let range: Range<Int64>
+    let total: Int64
+
+    static func parse(_ header: String?, requested: Range<Int64>) -> Self? {
+        guard let header, !requested.isEmpty, requested.lowerBound >= 0 else { return nil }
+        let fields = header.split(whereSeparator: { $0.isWhitespace })
+        guard fields.count == 2, fields[0].lowercased() == "bytes" else { return nil }
+        let parts = fields[1].split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 2, let total = Int64(parts[1]), total > 0 else { return nil }
+        let limits = parts[0].split(separator: "-", omittingEmptySubsequences: false)
+        guard limits.count == 2, let first = Int64(limits[0]), let last = Int64(limits[1]),
+              first == requested.lowerBound, first < total, last >= first,
+              last <= min(requested.upperBound, total) - 1 else { return nil }
+        return Self(range: first..<(last + 1), total: total)
+    }
+}

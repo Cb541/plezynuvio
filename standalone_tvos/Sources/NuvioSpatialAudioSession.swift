@@ -93,7 +93,11 @@ final class NuvioSpatialAudioSession: NuvioSpatialSession {
                     do { source = try await MatroskaFile.open(input) }
                     catch {
                         guard self.operation == generation, !Task.isCancelled else { return }
-                        self.fail("Spatial beta needs a seekable MKV stream with HTTP range support.")
+                        if let issue = error as? NuvioSpatialRangeIssue {
+                            self.fail(issue.message)
+                        } else {
+                            self.fail("The TrueHD stream's Matroska metadata could not be read. Choose a valid seekable MKV or reopen the stream.")
+                        }
                         return
                     }
                     let tracks = source.audioTracks.filter { $0.codecID == "A_TRUEHD" }
@@ -168,7 +172,20 @@ final class NuvioSpatialAudioSession: NuvioSpatialSession {
             } catch {
                 guard self.operation == generation, !Task.isCancelled else { return }
                 NSLog("[NuvioSpatial] TrueHD render failed (%@)", String(describing: type(of: error)))
-                self.fail("TrueHD object rendering failed or the track has no supported Atmos presentation.")
+                if let issue = error as? NuvioSpatialRangeIssue {
+                    self.fail(issue.message)
+                } else if let spatial = error as? SpatialAudioError {
+                    switch spatial {
+                    case .source:
+                        self.fail("TrueHD packet metadata could not be read. Reopen the stream.")
+                    case .unsupported:
+                        self.fail("The selected TrueHD track does not contain a supported Atmos presentation.")
+                    default:
+                        self.fail("TrueHD object rendering failed.")
+                    }
+                } else {
+                    self.fail("TrueHD object rendering failed.")
+                }
             }
         }
         // The encoder can block on output capacity while an enqueue is in
@@ -300,7 +317,10 @@ final class NuvioSpatialAudioSession: NuvioSpatialSession {
     }
 
     private func fail(_ reason: String) {
-        stop()
+        // The controller decides whether this error belongs to an obsolete
+        // seek. Keep verified container metadata until it explicitly stops
+        // the session; a recovery should not re-open a signed URL needlessly.
+        resetTimeline()
         onFailure(reason)
     }
 }

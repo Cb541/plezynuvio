@@ -87,3 +87,20 @@ check(sizeBatcher.append(Data(repeating: 1, count: 65000), at: 0) == nil, "large
 check(sizeBatcher.append(Data(repeating: 2, count: 1000), at: 0.001)?.bytes.count == 65000, "batch size bounded")
 check(sizeBatcher.finish()?.bytes.count == 1000, "large packet boundary preserves bytes")
 print("TrueHD adaptive buffer, refill, bounded retry, EOF, and lossless frame batching checks passed")
+
+// Validated range responses and safe, specific fallback reasons.
+let request: Range<Int64> = 100..<200
+check(NuvioSpatialContentRange.parse("bytes 100-199/1000", requested: request) == NuvioSpatialContentRange(range: request, total: 1000), "valid HTTP Content-Range")
+check(NuvioSpatialContentRange.parse("Bytes 100-149/1000", requested: request)?.range == 100..<150, "valid capped range")
+check(NuvioSpatialContentRange.parse("bytes 100-199/150", requested: request) == nil, "cannot exceed resource size")
+check(NuvioSpatialContentRange.parse("bytes 100-149/150", requested: request)?.total == 150, "final range clamped at EOF")
+check(NuvioSpatialContentRange.parse("bytes 0-99/1000", requested: request) == nil, "wrong byte offset rejected")
+check(NuvioSpatialContentRange.parse("bytes 100-200/1000", requested: request) == nil, "oversized response rejected")
+check(NuvioSpatialContentRange.parse("bytes 100-199/*", requested: request) == nil, "unknown length cannot seek safely")
+check(NuvioSpatialContentRange.parse(nil, requested: request) == nil, "range proof required")
+check(NuvioSpatialRangeIssue.http(429).retryable && NuvioSpatialRangeIssue.http(503).retryable, "bounded retry for throttling and server errors")
+check(!NuvioSpatialRangeIssue.http(403).retryable && NuvioSpatialRangeIssue.http(403).terminal, "do not retry access denial endlessly")
+check(!NuvioSpatialRangeIssue.http(200).retryable, "do not download whole file if server ignores Range")
+check(NuvioSpatialRangeIssue.shortRead.retryable, "short read can recover")
+check(NuvioSpatialRangeIssue.resourceChanged.terminal, "do not mix bytes from changed resources")
+print("TrueHD validated HTTP range and retry policy checks passed")

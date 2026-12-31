@@ -20,10 +20,8 @@ permissions:
 
 jobs:
   tvos:
-    # Standard Xcode 27 Apple Silicon image; separate from the older macOS images.
-    runs-on: xcode-27
-    env:
-      DEVELOPER_DIR: /Applications/Xcode.app/Contents/Developer
+    # Retry on standard Apple Silicon macOS 26 image; use its default Xcode.
+    runs-on: macos-26
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4

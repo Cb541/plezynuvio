@@ -325,6 +325,9 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
     /// during TrueHD so it does not decode the same high-bitrate track twice.
     private var spatialPCMDisabled = false
     private var spatialSavedCacheSeconds: String?
+    private var spatialAppliedCacheSeconds: Double?
+    private var spatialReadAhead = NuvioSpatialReadAheadPolicy()
+    private var spatialClockRestarts = NuvioSpatialClockRestartBudget()
     private var spatialHolding = false
     private var spatialRefillAwaitingPause = false
     private var spatialResumeAfterHold = false
@@ -4005,6 +4008,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         guard spatialPhase != .off else { return }
         let first = spatialSeekRecovery.interrupt(now: ProcessInfo.processInfo.systemUptime)
         guard first else { return }
+        spatialClockRestarts.reset()
         // Invalidate both the controller callbacks and the separate decoder's
         // generation. A late ready callback cannot activate the old timeline.
         // Keep the logical playback hold and its intended resume/pause state;
@@ -4066,19 +4070,28 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         }
     }
 
-    /// MPV's normal six-hour disk prefetch competes with the independent
-    /// TrueHD range reader. Allow a healthy video cushion instead, only
-    /// for the spatial session, and restore the exact previous option.
+    /// Give the sidecar's range reader a head start on demanding remuxes
+    /// instead of allowing MPV to monopolize the connection. Restore the
+    /// original cache option on fallback or when leaving the player.
     private func limitSpatialVideoReadAhead(_ core: MpvPlayerCore, operation: Int) {
         guard spatialSavedCacheSeconds == nil else { return }
         core.getPropertyAsync("options/cache-secs") { [weak self, weak core] result in
             guard let self, let core, self.core === core, self.spatialOperation == operation,
                   self.spatialPhase != .off, self.spatialSavedCacheSeconds == nil,
                   case .success(let raw) = result, let raw,
-                  let seconds = Double(raw), seconds > 30 else { return }
+                  let seconds = Double(raw), seconds.isFinite, seconds > 12 else { return }
             self.spatialSavedCacheSeconds = raw
-            core.setProperty("options/cache-secs", value: "30")
+            self.spatialReadAhead = NuvioSpatialReadAheadPolicy()
+            self.applySpatialVideoReadAhead(core, target: self.spatialReadAhead.target)
         }
+    }
+
+    private func applySpatialVideoReadAhead(_ core: MpvPlayerCore, target: Double) {
+        guard let saved = spatialSavedCacheSeconds, let original = Double(saved) else { return }
+        let value = min(original, target)
+        guard spatialAppliedCacheSeconds != value else { return }
+        spatialAppliedCacheSeconds = value
+        core.setProperty("options/cache-secs", value: String(value))
     }
 
     private func prepareSpatialVideoOnly(_ core: MpvPlayerCore, operation: Int, preparationID: Int, fastSeek: Bool) {
@@ -4227,6 +4240,9 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
             core?.setProperty("options/cache-secs", value: value)
             spatialSavedCacheSeconds = nil
         }
+        spatialAppliedCacheSeconds = nil
+        spatialReadAhead = NuvioSpatialReadAheadPolicy()
+        spatialClockRestarts.reset()
         spatialTrackID = nil
         spatialSeekRecovery.reset()
         spatialPreparationID += 1
@@ -4300,6 +4316,11 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
             return
         }
         guard let session = spatialSession else { return }
+        let uptime = ProcessInfo.processInfo.systemUptime
+        let cacheTarget = spatialReadAhead.observe(now: uptime,
+            active: spatialPhase == .active && session.ready,
+            compressed: session.compressedSeconds, videoBuffering: spatialCachePaused)
+        applySpatialVideoReadAhead(core, target: cacheTarget)
         if spatialSeekRecovery.pending {
             if spatialSeekRecovery.canRestart(now: ProcessInfo.processInfo.systemUptime, seeking: false) {
                 prepareSpatialAtCurrentPosition()
@@ -4313,10 +4334,13 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         }
         let position = NuvioSpatialAudioPolicy.presentationTime(video: core.timePos, delayMs: audioDelayMs)
         if !session.synchronize(to: position, playing: !core.isPaused && playing) {
-            prepareSpatialAtCurrentPosition()
+            if spatialClockRestarts.allow(now: uptime) {
+                prepareSpatialAtCurrentPosition()
+            } else {
+                failSpatialAudio(message: "Repeated TrueHD timeline discontinuities; using fallback audio.")
+            }
             return
         }
-        let uptime = ProcessInfo.processInfo.systemUptime
         if toolPanel == .audio && uptime - spatialLastUIUpdate > 1 {
             spatialLastUIUpdate = uptime
             refreshAudioSettingsRows()
@@ -4745,7 +4769,10 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
     // the separate Apple spatial renderer while MPV is deliberately video-only.
     private var spatialOutputStatus: String {
         guard spatialPhase != .off else { return "Off" }
-        guard spatialPhase == .active, let session = spatialSession else { return "Preparing / buffering" }
+        guard let session = spatialSession else { return "Preparing / buffering" }
+        if session.refilling { return "Refilling · decoder retained" }
+        guard spatialPhase == .active else { return "Preparing / buffering" }
+        if spatialCachePaused || session.waitingForVideoClock { return "Waiting for video clock" }
         return NuvioAudioInformation.spatialStatus(ready: session.ready, running: session.running,
             renderer: session.rendererState, activator: session.activatorRunning)
     }
@@ -4836,6 +4863,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
                 "Encoding  " + targetRate,
                 "Status  " + spatialOutputStatus,
                 "Buffers  " + buffered,
+                "Recoveries  " + String(spatialSession?.refillCount ?? 0) + " in current timeline",
                 "Clock delta  " + (clockDelta ?? "Not measuring")
             ])
         }

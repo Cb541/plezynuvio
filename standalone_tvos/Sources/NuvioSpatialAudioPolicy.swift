@@ -58,18 +58,95 @@ enum NuvioSpatialAudioPolicy {
         return max(0, video - Double(delayMs) / 1000)
     }
 
-    enum SyncAction: Equatable { case none, pause, start, align, rebuffer }
+    enum SyncAction: Equatable { case none, pause, hold, start, align, refill, rebuffer }
 
+    /// A stale video clock is not a seek. Pause the audio at its own clock
+    /// and let video catch up. If video leads, advance only into known
+    /// rendered samples, or refill the SAME renderer at the target.
     static func sync(video: Double, audio: Double, running: Bool, wasRunning: Bool,
-                     sinceCorrection: Double) -> SyncAction {
-        guard video.isFinite, audio.isFinite else { return .rebuffer }
-        let difference = abs(video - audio)
-        if difference > 1.5 { return .rebuffer }
-        if !running { return wasRunning ? .pause : .none }
-        if !wasRunning { return .start }
-        // Avoid repeated or jitter-driven clock jumps; video remains master.
-        if difference > 0.32 && sinceCorrection >= 3 { return .align }
+                     sinceCorrection: Double, queuedAhead: Double,
+                     stalled: Bool = false, discontinuity: Bool = false,
+                     final: Bool = false) -> SyncAction {
+        guard video.isFinite, audio.isFinite else { return wasRunning ? .pause : .none }
+        guard running else { return wasRunning ? .pause : .none }
+        if discontinuity { return .rebuffer }
+        let delta = video - audio
+        // Hysteresis: hold on substantial drift, resume close to the
+        // master clock. Never seek audio backwards during network stalls.
+        if stalled || delta < (wasRunning ? -0.55 : -0.14) {
+            return wasRunning ? .hold : .none
+        }
+        let available = queuedAhead.isFinite ? max(0, queuedAhead - 0.15) : 0
+        if !wasRunning {
+            if delta > 0.18 && delta > available && !final { return .refill }
+            return .start
+        }
+        if delta > 0.55 && sinceCorrection >= 1.0 {
+            if delta <= available || final { return .align }
+            return .refill
+        }
         return .none
+    }
+}
+
+/// Distinguish a real unannounced timeline jump from a stalled clock or a
+/// delayed UI timer. Explicit seeks are coalesced by the controller.
+struct NuvioSpatialClockProgress {
+    private var previous: Double?
+    private var sampledAt: Double?
+    private var advancedAt: Double?
+
+    mutating func observe(video: Double, now: Double, playing: Bool)
+        -> (stalled: Bool, discontinuity: Bool) {
+        guard video.isFinite, playing else {
+            reset()
+            return (false, false)
+        }
+        let old = previous ?? video
+        let elapsed = max(0, now - (sampledAt ?? now))
+        let step = video - old
+        previous = video
+        sampledAt = now
+        if advancedAt == nil || step > 0.015 { advancedAt = now }
+        let jump = step < -2 || step > max(8, elapsed + 4)
+        let stalled = !jump && now - (advancedAt ?? now) >= 0.5
+        return (stalled, jump)
+    }
+
+    mutating func reset() { self = Self() }
+}
+
+/// Limit repeated unexpected discontinuities even when explicit seeks are
+/// working normally. A failed sidecar must not loop indefinitely.
+struct NuvioSpatialClockRestartBudget {
+    private var recent: [Double] = []
+    mutating func allow(now: Double) -> Bool {
+        recent.removeAll { now - $0 >= 60 }
+        guard recent.count < 2 else { return false }
+        recent.append(now)
+        return true
+    }
+    mutating func reset() { recent.removeAll() }
+}
+
+/// Video and the TrueHD reader compete for the same connection. Give the
+/// audio queue room during startup/refill, then expand video read-ahead
+/// only after the audio reserve has stabilized. No rapid option oscillation.
+struct NuvioSpatialReadAheadPolicy {
+    private(set) var target = 12.0
+    private var healthySince: Double?
+    mutating func observe(now: Double, active: Bool, compressed: Double,
+                          videoBuffering: Bool) -> Double {
+        if !active || compressed < 4 {
+            healthySince = nil
+            target = 12
+        } else if videoBuffering || compressed >= 9 {
+            if healthySince == nil { healthySince = now }
+            if now - (healthySince ?? now) >= 3 { target = 24 }
+        } else {
+            healthySince = nil
+        }
+        return target
     }
 }
 
@@ -111,8 +188,11 @@ struct NuvioSpatialBufferPolicy {
     private var highWater = 0.0
     private var playbackHighWater = 0.0
     private var lowSince: Double?
+    private var lastRenderEnd: Double?
+    private var lastRenderProgress: Double?
     private var refillTimes: [Double] = []
-    private var recovering = false
+    private(set) var recovering = false
+    private(set) var refillCount = 0
     private let fastSeek: Bool
 
     init(now: Double, fastSeek: Bool = false) {
@@ -121,11 +201,16 @@ struct NuvioSpatialBufferPolicy {
         lastGrowth = now
     }
 
-    mutating func suspendLowWater() { lowSince = nil }
+    mutating func suspendLowWater() {
+        lowSince = nil
+        lastRenderEnd = nil
+        lastRenderProgress = nil
+    }
 
     mutating func observe(queued: Double, rendererReady: Bool, running: Bool,
                           final: Bool, now: Double, compressedAhead: Double = 12,
-                          producerEnded: Bool = false, reservoirFull: Bool = false) -> Action {
+                          producerEnded: Bool = false, reservoirFull: Bool = false,
+                          renderedEnd: Double? = nil) -> Action {
         let ahead = queued.isFinite ? max(0, queued) : 0
         if priming {
             if ahead > highWater + 0.04 {
@@ -142,7 +227,7 @@ struct NuvioSpatialBufferPolicy {
             // target. The independent compressed reservoir supplies it even
             // while the decoder is blocked on the native queue.
             let reservoirReady = producerEnded || reservoirFull ||
-                compressedAhead >= (recovering ? 7.0 : (quick ? 2.0 : 5.0))
+                compressedAhead >= (recovering ? 9.0 : (quick ? 2.0 : 5.0))
             // The end of a very short remaining clip need not fill a normal
             // startup buffer; endOfStream has already flushed the encoder.
             if (reservoirReady && rendererReady && (ahead >= renderTarget || plateau)) ||
@@ -158,6 +243,16 @@ struct NuvioSpatialBufferPolicy {
         }
         // A drained final queue is natural at EOF, not network starvation.
         playbackHighWater = max(playbackHighWater, ahead)
+        if let renderedEnd, renderedEnd.isFinite, ahead > 0.05 {
+            if let previous = lastRenderEnd {
+                if renderedEnd > previous + 0.035 {
+                    lastRenderProgress = now
+                    lastRenderEnd = renderedEnd
+                }
+            } else {
+                lastRenderEnd = renderedEnd
+            }
+        }
         // Pause *before* the last sample drains, rather than after a visible
         // dropout. Scale to the actual native renderer's queue capacity.
         let lowWater = min(0.45, max(0.08, playbackHighWater * 0.25))
@@ -165,17 +260,31 @@ struct NuvioSpatialBufferPolicy {
             lowSince = nil
             return .none
         }
+        // AVFoundation can operate with a shallow rolling queue even
+        // after a much larger pre-roll. A continually advancing rendered
+        // endpoint is evidence of healthy conversion, not starvation.
+        if ahead >= 0.08, let lastRenderProgress, now - lastRenderProgress < 0.25 {
+            lowSince = nil
+            return .none
+        }
         if lowSince == nil { lowSince = now }
         guard now - (lowSince ?? now) >= 0.15 else { return .none }
+        return requestRefill(now: now)
+    }
+
+    /// Both actual starvation and clock repair reuse this bounded refill path.
+    mutating func requestRefill(now: Double) -> Action {
+        guard !priming else { return .none }
         refillTimes.removeAll { now - $0 >= 60 }
         guard refillTimes.count < 3 else { return .exhausted }
         refillTimes.append(now)
+        refillCount += 1
         priming = true
         recovering = true
         primingSince = now
         lastGrowth = now
         highWater = 0
-        lowSince = nil
+        suspendLowWater()
         return .refill
     }
 }

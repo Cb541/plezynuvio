@@ -17,6 +17,9 @@ protocol NuvioSpatialSession: AnyObject {
     var rendererState: NuvioSpatialRendererState { get }
     var sourceBitrateEstimate: Double? { get }
     var clockDeltaMs: Double? { get }
+    var waitingForVideoClock: Bool { get }
+    var refilling: Bool { get }
+    var refillCount: Int { get }
     func prepare(at second: Double, fastSeek: Bool)
     func synchronize(to second: Double, playing: Bool) -> Bool
     func suspend()
@@ -57,6 +60,10 @@ final class NuvioSpatialAudioSession: NuvioSpatialSession {
     private var lastAudioHealth = ProcessInfo.processInfo.systemUptime
     private var bufferPolicy = NuvioSpatialBufferPolicy(now: ProcessInfo.processInfo.systemUptime)
     private var feedEnded = false
+    private var clockProgress = NuvioSpatialClockProgress()
+    private(set) var waitingForVideoClock = false
+    var refilling: Bool { bufferPolicy.recovering }
+    var refillCount: Int { bufferPolicy.refillCount }
     private(set) var ready = false
     private(set) var running = false
     private(set) var queuedSeconds = 0.0
@@ -216,6 +223,10 @@ final class NuvioSpatialAudioSession: NuvioSpatialSession {
                 if let audio = self.renderer {
                     let queued = await audio.queuedAhead
                     let available = queued.seconds
+                    let sampledClock = self.synchronizer?.currentTime().seconds
+                    let renderedEnd: Double? = sampledClock.flatMap { clock in
+                        clock.isFinite && available.isFinite && available > 0.05 ? clock + available : nil
+                    }
                     let readyToStart = await audio.isReadyToPlay
                     let status = await audio.renderingStatus
                     let reservoir = await queue.snapshot()
@@ -237,7 +248,8 @@ final class NuvioSpatialAudioSession: NuvioSpatialSession {
                     let action = self.bufferPolicy.observe(queued: self.queuedSeconds,
                         rendererReady: readyToStart, running: self.running,
                         final: self.feedEnded, now: uptime, compressedAhead: reservoir.seconds,
-                        producerEnded: reservoir.ended, reservoirFull: reservoir.saturated)
+                        producerEnded: reservoir.ended, reservoirFull: reservoir.saturated,
+                        renderedEnd: renderedEnd)
                     switch action {
                     case .none: break
                     case .ready:
@@ -247,9 +259,7 @@ final class NuvioSpatialAudioSession: NuvioSpatialSession {
                         self.onReady()
                     case .refill:
                         NSLog("[NuvioSpatial] refill: %.2fs rendered, %.2fs compressed", self.queuedSeconds, self.compressedSeconds)
-                        self.ready = false
-                        self.suspend()
-                        self.onBuffering()
+                        self.holdForRefill()
                     case .exhausted:
                         self.fail(reservoir.seconds > 2 ?
                             "TrueHD conversion could not keep up with playback." :
@@ -272,35 +282,71 @@ final class NuvioSpatialAudioSession: NuvioSpatialSession {
         }
     }
 
-    /// Returns false for a discontinuity that requires an actual decoder flush
-    /// and rebuffer, rather than silently chasing a stale audio timeline.
+    /// Returns false only for a genuine unexpected timeline discontinuity.
+    /// A buffer/clock repair leaves the renderer, demux and queue intact.
     func synchronize(to second: Double, playing: Bool) -> Bool {
         guard ready, let synchronizer else { return true }
         let now = ProcessInfo.processInfo.systemUptime
         let current = synchronizer.currentTime().seconds
         clockDeltaMs = current.isFinite && second.isFinite ? (current - second) * 1000 : nil
+        if !playing { waitingForVideoClock = false }
+        let progress = clockProgress.observe(video: second, now: now, playing: playing)
         let action = NuvioSpatialAudioPolicy.sync(video: second, audio: current,
-            running: playing, wasRunning: running, sinceCorrection: now - lastCorrection)
-        let time = CMTime(seconds: max(0, second), preferredTimescale: 48000)
+            running: playing, wasRunning: running, sinceCorrection: now - lastCorrection,
+            queuedAhead: queuedSeconds, stalled: progress.stalled,
+            discontinuity: progress.discontinuity, final: feedEnded)
         switch action {
-        case .none: break
-        case .rebuffer: suspend(); return false
+        case .none:
+            if playing && !running && (progress.stalled || current - second > 0.14) {
+                waitingForVideoClock = true
+            }
+        case .rebuffer:
+            suspend()
+            return false
         case .pause:
-            synchronizer.setRate(0, time: time)
+            suspend()
+        case .hold:
+            // Freeze at the current audio timestamp, not a stale video
+            // timestamp: jumping backwards can exhaust already played audio.
+            synchronizer.rate = 0
             running = false
+            waitingForVideoClock = true
             bufferPolicy.suspendLowWater()
         case .start, .align:
+            let time = CMTime(seconds: max(0, second, current), preferredTimescale: 48000)
             synchronizer.setRate(1, time: time)
             if !running { lastAudioHealth = now; bufferPolicy.suspendLowWater() }
             running = true
+            waitingForVideoClock = false
             lastCorrection = now
+        case .refill:
+            // Advance the paused native clock to the video's target. This
+            // frees capacity for the existing encoder to fill at that time;
+            // never destroy a decoder just for a short clock mismatch.
+            switch bufferPolicy.requestRefill(now: now) {
+            case .refill:
+                synchronizer.setRate(0, time: CMTime(seconds: max(0, second), preferredTimescale: 48000))
+                NSLog("[NuvioSpatial] clock refill: delta %.2fs, queued %.2fs", second - current, queuedSeconds)
+                holdForRefill()
+            case .exhausted:
+                fail("TrueHD spatial clock could not stabilize after repeated buffer recovery.")
+            default: break
+            }
         }
         return true
+    }
+
+    private func holdForRefill() {
+        ready = false
+        suspend()
+        onBuffering()
     }
 
     func suspend() {
         if running { synchronizer?.rate = 0 }
         running = false
+        waitingForVideoClock = false
+        clockProgress.reset()
         bufferPolicy.suspendLowWater()
     }
 
@@ -344,6 +390,8 @@ final class NuvioSpatialAudioSession: NuvioSpatialSession {
         outputInfo = nil
         rendererState = .idle
         clockDeltaMs = nil
+        clockProgress.reset()
+        waitingForVideoClock = false
         feedEnded = false
         bufferPolicy.suspendLowWater()
     }

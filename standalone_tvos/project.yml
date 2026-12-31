@@ -25,8 +25,8 @@ targets:
       properties:
         CFBundleDisplayName: Nuvio Player
         CFBundleName: Nuvio Player
-        CFBundleShortVersionString: "1.1.14"
-        CFBundleVersion: "22"
+        CFBundleShortVersionString: "1.1.15"
+        CFBundleVersion: "23"
         CFBundleURLTypes:
           - CFBundleURLName: com.cb541.nuvio.player
             CFBundleURLSchemes:

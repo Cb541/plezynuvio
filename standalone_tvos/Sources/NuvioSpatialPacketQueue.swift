@@ -14,9 +14,9 @@ actor NuvioSpatialPacketQueue {
     private var batches: [NuvioSpatialPacketBatch] = []
     private var byteCount = 0
     private var ended = false
-    private let maxBytes = 12 * 1024 * 1024
-    private let maxBatches = 150
-    private let maxSeconds = 12.0
+    private let maxBytes = 20 * 1024 * 1024
+    private let maxBatches = 320
+    private let maxSeconds = 20.0
 
     private var seconds: Double {
         guard let first = batches.first, let last = batches.last else { return 0 }

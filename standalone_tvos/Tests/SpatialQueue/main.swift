@@ -21,7 +21,7 @@ struct SpatialQueueChecks {
         // becomes available, and verify every batch is still FIFO.
         let bounded = NuvioSpatialPacketQueue()
         let base = NuvioSpatialPacketBatch(bytes: Data([1]), firstTime: 0, lastTime: 0.1, count: 1)
-        let far = NuvioSpatialPacketBatch(bytes: Data([2]), firstTime: 12, lastTime: 12.1, count: 1)
+        let far = NuvioSpatialPacketBatch(bytes: Data([2]), firstTime: 20, lastTime: 20.1, count: 1)
         try await bounded.append(base)
         try await bounded.append(far)
         let full = await bounded.snapshot()

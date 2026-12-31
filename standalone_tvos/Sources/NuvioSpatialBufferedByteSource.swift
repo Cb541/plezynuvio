@@ -152,7 +152,19 @@ actor NuvioSpatialBufferedByteSource: MediaByteSource {
         if let current, contains(current.range, requested) {
             return slice(current.data, from: current.range, for: requested)
         }
-        if let next = pending, contains(next.range, requested) {
+        // Reuse an adjacent prefetched window even when a parser read
+        // straddles the boundary. Otherwise every crossing cancels the
+        // next transfer and downloads already cached interleaved video.
+        let prefix: (range: Range<Int64>, data: Data)? = current.flatMap { cached in
+            guard let next = pending, cached.range.upperBound == next.range.lowerBound,
+                  requested.lowerBound >= cached.range.lowerBound,
+                  requested.lowerBound < cached.range.upperBound,
+                  requested.upperBound > cached.range.upperBound,
+                  requested.upperBound <= next.range.upperBound else { return nil }
+            let part = requested.lowerBound..<cached.range.upperBound
+            return (part, slice(cached.data, from: cached.range, for: part))
+        }
+        if let next = pending, contains(next.range, requested) || prefix != nil {
             do {
                 let response = try await withTaskCancellationHandler {
                     try await next.task.value
@@ -164,6 +176,12 @@ actor NuvioSpatialBufferedByteSource: MediaByteSource {
                 current = (next.range, data)
                 advanceQuickWindow()
                 startPrefetch(after: next.range.upperBound, length: length)
+                if let prefix {
+                    var joined = prefix.data
+                    joined.append(slice(data, from: next.range,
+                                        for: prefix.range.upperBound..<requested.upperBound))
+                    return joined
+                }
                 return slice(data, from: next.range, for: requested)
             } catch let issue as NuvioSpatialRangeIssue {
                 try check(generation)

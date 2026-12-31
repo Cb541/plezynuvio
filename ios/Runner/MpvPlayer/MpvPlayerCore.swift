@@ -24,6 +24,8 @@ class MpvPlayerCore: MpvPlayerCoreBase {
     private var displayModeSwitchWaiterGeneration = 0
   #endif
 
+  private(set) var nativeDisplayRequestDescription = "Display match not requested"
+
   var isPipStarting = false
 
   private static func log(_ message: @autoclosure () -> String) {
@@ -314,12 +316,18 @@ class MpvPlayerCore: MpvPlayerCoreBase {
         return false
       }
 
+      // Profile 8.4 has an HLG-compatible base layer. Do not synthesize
+      // an HDR10-compatible DV configuration when the actual base is HLG.
+      // An explicitly reported compatibility ID always wins.
+      let transfer = (gamma ?? "").lowercased()
+      let resolvedCompatibilityId: Int64? = doviCompatibilityId ??
+        (doviProfile == 8 && (transfer.contains("hlg") || transfer.contains("arib")) ? 4 : nil)
       let sourceBaseRange = Self.resolveBaseDisplayDynamicRange(
         sigPeak: sigPeak,
         gamma: gamma,
         primaries: primaries,
         colorMatrix: colorMatrix,
-        doviCompatibilityId: doviCompatibilityId
+        doviCompatibilityId: resolvedCompatibilityId
       )
       let sourceRange: DisplayDynamicRange = sourceHasDolbyVision ? .dolbyVision : sourceBaseRange
       // The HDR toggle (`hdrEnabled`) is authoritative on tvOS: when it's off,
@@ -350,7 +358,7 @@ class MpvPlayerCore: MpvPlayerCoreBase {
         height: height,
         doviProfile: doviProfile,
         doviLevel: doviLevel,
-        doviCompatibilityId: doviCompatibilityId)
+        doviCompatibilityId: resolvedCompatibilityId)
       if formatDescription == nil, sourceHasDolbyVision, hdrEnabled {
         displayRange = sourceBaseRange
         formatDescription = Self.makeDisplayFormatDescription(
@@ -359,7 +367,7 @@ class MpvPlayerCore: MpvPlayerCoreBase {
           height: height,
           doviProfile: doviProfile,
           doviLevel: doviLevel,
-          doviCompatibilityId: doviCompatibilityId)
+          doviCompatibilityId: resolvedCompatibilityId)
       }
 
       guard let formatDescription else {
@@ -368,7 +376,8 @@ class MpvPlayerCore: MpvPlayerCoreBase {
       }
 
       let criteriaKey =
-        "\(displayRange.rawValue)|\(refreshRate)|\(width)x\(height)|\(doviProfile)|\(doviLevel)|\(doviCompatibilityId ?? -1)"
+        "\(displayRange.rawValue)|\(refreshRate)|\(width)x\(height)|\(doviProfile)|\(doviLevel)|\(resolvedCompatibilityId ?? -1)"
+      nativeDisplayRequestDescription = "\(displayRange.rawValue) requested · \(String(format: "%.3f", refreshRate)) Hz"
       if Self.activeDisplayCriteriaKey == criteriaKey && displayManager.preferredDisplayCriteria != nil {
         return true
       }
@@ -381,7 +390,7 @@ class MpvPlayerCore: MpvPlayerCoreBase {
       Self.activeDisplayCriteriaKey = criteriaKey
       displayCriteriaWritePending = true
       Self.log(
-        "preferredDisplayCriteria set to \(displayRange.rawValue) (source: \(sourceRange.rawValue), fps: \(refreshRate), \(width)x\(height), DV profile: \(doviProfile), level: \(doviLevel), compat: \(doviCompatibilityId ?? -1))"
+        "preferredDisplayCriteria set to \(displayRange.rawValue) (source: \(sourceRange.rawValue), fps: \(refreshRate), \(width)x\(height), DV profile: \(doviProfile), level: \(doviLevel), compat: \(resolvedCompatibilityId ?? -1))"
       )
       return true
     #else
@@ -415,6 +424,7 @@ class MpvPlayerCore: MpvPlayerCoreBase {
     }
 
     private func clearDisplayCriteria(_ displayManager: AVDisplayManager, reason: String) {
+      nativeDisplayRequestDescription = "Display match: \(reason)"
       guard Self.activeDisplayCriteriaKey != nil || displayManager.preferredDisplayCriteria != nil else { return }
       displayManager.preferredDisplayCriteria = nil
       Self.activeDisplayCriteriaKey = nil

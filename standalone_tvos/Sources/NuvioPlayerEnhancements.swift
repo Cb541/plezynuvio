@@ -51,16 +51,15 @@ enum NuvioGeometry {
     }
 }
 
-/// Opt-in, non-neural FFmpeg processing. Spatial scaling is capped well below
-/// native 4K; HDR/DV are excluded even when HDR color boost is explicitly on.
+/// Opt-in Metal enhancement. All HDR and DV paths remain unmodified.
 enum NuvioClarity: Int, CaseIterable {
     case off, clean, detail, upscale
-    var title: String {
+    func title(width: Double, height: Double) -> String {
         switch self {
         case .off: return "Off"
-        case .clean: return "Clean"
-        case .detail: return "Clean + detail"
-        case .upscale: return "Clean + upscale"
+        case .clean: return "Grain reduction"
+        case .detail: return "Enhanced detail"
+        case .upscale: return width > 1920 || height > 1080 ? "Strong detail" : "GPU upscale + detail"
         }
     }
 
@@ -69,28 +68,8 @@ enum NuvioClarity: Int, CaseIterable {
         let knownSDR = ["bt.1886", "bt1886", "srgb", "gamma2.2", "gamma2.4",
                         "bt.709", "bt709", "bt.601", "bt601"].contains(gamma.lowercased())
         return knownSDR && !hdr && !dolbyVision &&
-            width > 0 && height > 0 && width <= 4096 && height <= 2160
+            width >= 16 && height >= 16 && width <= 4096 && height <= 2160
     }
-
-    /// The currently pinned MPVKit FFmpeg disables hqdn3d and unsharp.
-    /// Use its enabled scale filter for an actual spatial smoothing pass
-    /// and reconstruction. This is resampling, not temporal denoising or AI.
-    func filters(width: Int, height: Int) -> [String] {
-        guard self != .off, width >= 16, height >= 16 else { return [] }
-        let large = width > 1920 || height > 1080
-        let reduction = self == .clean ? (large ? 0.90 : 0.85) : 0.93
-        func even(_ n: Double) -> Int { max(2, Int(n / 2) * 2) }
-        let w = even(Double(width) * reduction)
-        let h = even(Double(height) * reduction)
-        let factor = self == .upscale && !large
-            ? min(1.5, min(2560.0 / Double(width), 1440.0 / Double(height))) : 1.0
-        let outW = even(Double(width) * factor)
-        let outH = even(Double(height) * factor)
-        let reconstruction = self == .clean ? "bicubic" : "lanczos"
-        return ["scale=\(w):\(h):flags=area",
-                "scale=\(outW):\(outH):flags=\(reconstruction)"]
-    }
-
 }
 
 enum NuvioAudioOutput: Int, CaseIterable {

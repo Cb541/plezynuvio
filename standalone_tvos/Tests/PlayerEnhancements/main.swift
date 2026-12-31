@@ -28,14 +28,11 @@ require(NuvioClarity.permits(gamma: "bt.1886", hdr: false, dolbyVision: false, w
 require(!NuvioClarity.permits(gamma: "bt.1886", hdr: false, dolbyVision: true, width: 1920, height: 1080), "DV always protected")
 require(!NuvioClarity.permits(gamma: "pq", hdr: true, dolbyVision: false, width: 3840, height: 2160), "HDR protected")
 require(!NuvioClarity.permits(gamma: "", hdr: false, dolbyVision: false, width: 1920, height: 1080), "unknown transfer protected")
-require(NuvioClarity.upscale.filters(width: 1920, height: 1080).contains("scale=2560:1440:flags=lanczos"), "bounded upscale")
-require(NuvioClarity.upscale.filters(width: 3840, height: 2160).last == "scale=3840:2160:flags=lanczos", "4K preserves final resolution")
-for mode in [NuvioClarity.clean, .detail, .upscale] {
-    let filters = mode.filters(width: 1920, height: 1080)
-    require(filters.count == 2 && filters.allSatisfy { $0.hasPrefix("scale=") }, "only pinned FFmpeg filters")
-}
-require(NuvioClarity.clean.filters(width: 1920, height: 1080).last == "scale=1920:1080:flags=bicubic", "cleanup keeps resolution")
-require(NuvioClarity.off.filters(width: 1920, height: 1080).isEmpty, "off is untouched")
+require(NuvioClarity.upscale.title(width: 3840, height: 2160) == "Strong detail", "4K uses detail, not upscale")
+require(NuvioClarity.upscale.title(width: 1920, height: 1080) == "GPU upscale + detail", "HD upscale")
+require(NuvioClarity.clean.title(width: 1920, height: 1080) == "Grain reduction", "cleanup mode")
+require(NuvioClarity.off.rawValue == 0 && NuvioClarity.clean.rawValue == 1 && NuvioClarity.detail.rawValue == 2 && NuvioClarity.upscale.rawValue == 3, "native shader mode contract")
+require(!NuvioClarity.permits(gamma: "hlg", hdr: true, dolbyVision: false, width: 3840, height: 2160), "HLG protected")
 let lossless = ["type": "audio", "id": "1", "lang": "eng", "codec": "truehd", "demux-channel-count": "8"]
 let stereo = ["type": "audio", "id": "2", "lang": "en", "codec": "aac", "demux-channel-count": "2"]
 let commentary = ["type": "audio", "id": "3", "lang": "eng", "title": "Director commentary", "codec": "truehd", "demux-channel-count": "8"]

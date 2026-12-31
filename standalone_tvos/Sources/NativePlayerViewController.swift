@@ -285,11 +285,10 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
     private var pendingResumePercent: Double?
     private var clarity: NuvioClarity = .off
     private var clarityGamma = ""
-    private var clarityMessage = ""
     private var claritySourceSize: CGSize?
     private var clarityAvailable: Bool {
         guard let size = claritySourceSize else { return false }
-        return sourceColorMetadataReady && !colorFilterFailed &&
+        return frameTapInstalled && sourceColorMetadataReady &&
             NuvioClarity.permits(gamma: clarityGamma, hdr: sourceIsHDR,
                 dolbyVision: requiresNativeDolbyVision,
                 width: Int(size.width), height: Int(size.height))
@@ -412,7 +411,6 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
     private var colorFilterVerified = false
     private var colorFilterActive = false
     private var appliedVideoFilterSpec = ""
-    private var clarityRejected = false
     private var colorFilterOperation = 0
     private var colorFilterTimer: Timer?
     private var colorFilterFailed = false
@@ -999,7 +997,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         horizontalStretch = CGFloat(max(50, min(200, savedHorizontal))) / 100
         clarity = .off
         clarityGamma = ""
-        clarityMessage = ""
+
         claritySourceSize = nil
         audioOutput = NuvioAudioOutput(rawValue: UserDefaults.standard.integer(forKey: "Nuvio.AudioOutput")) ?? .system
         audioAutoQuality = UserDefaults.standard.object(forKey: "Nuvio.AutoAudioQuality") as? Bool ?? true
@@ -1056,7 +1054,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         vividEnabled = NuvioVividPreferences.isEnabled()
         colorFilterActive = false
         appliedVideoFilterSpec = ""
-        clarityRejected = false
+
         colorFilterInFlight = false
         colorCopyMode = false
         colorEffectRequestedForVideo = false
@@ -2017,7 +2015,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         zoomLabel.text = "\(selectedPictureControl == 1 ? "▶ " : "   ")Zoom: \(Int((zoom * 100).rounded()))%"
         stretchLabel.text = "\(selectedPictureControl == 2 ? "▶ " : "   ")Vertical stretch: \(Int((verticalStretch * 100).rounded()))%"
         horizontalStretchLabel.text = "\(selectedPictureControl == 3 ? "▶ " : "   ")Horizontal stretch: \(Int((horizontalStretch * 100).rounded()))%"
-        clarityLabel.text = "\(selectedPictureControl == 9 ? "▶ " : "   ")SDR clarity: \(clarityAvailable ? clarity.title : "Unavailable")"
+        clarityLabel.text = "\(selectedPictureControl == 9 ? "▶ " : "   ")Clarity: \(clarityAvailable ? clarity.title(width: Double(claritySourceSize?.width ?? 0), height: Double(claritySourceSize?.height ?? 0)) : "Unavailable")"
         saturationLabel.text = "\(selectedPictureControl == 4 ? "▶ " : "   ")Saturation: \(Int((colorSaturation * 100).rounded()))%"
         contrastLabel.text = "\(selectedPictureControl == 5 ? "▶ " : "   ")Contrast: \(Int((colorContrast * 100).rounded()))%"
         brightnessLabel.text = "\(selectedPictureControl == 6 ? "▶ " : "   ")Brightness: \(Int((colorBrightness * 100).rounded()))%"
@@ -2050,24 +2048,16 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
             : .gray
         dolbyVisionLabel.textColor = requiresNativeDolbyVision
             ? (selectedPictureControl == 0 ? .white : .lightGray) : .gray
-        if selectedPictureControl == 9 && !clarityMessage.isEmpty {
-            colorStatusLabel.text = clarityMessage
-        } else if selectedPictureControl == 9 && !clarityAvailable {
-            colorStatusLabel.text = "Clarity requires confirmed SDR (up to 4K).\nHDR and Dolby Vision remain untouched."
+        if selectedPictureControl == 9 && !clarityAvailable {
+            colorStatusLabel.text = "Requires confirmed SDR and native frame tap.\nHDR and Dolby Vision protected."
         } else if selectedPictureControl == 9 {
-            if colorFilterInFlight {
-                colorStatusLabel.text = "Applying SDR clarity…"
-            } else if clarity == .off {
-                colorStatusLabel.text = "Select cycles clarity modes. Left/right adjusts.\nOnly confirmed SDR is processed."
-            } else {
-                let containsClarity = appliedVideoFilterSpec.contains("scale=")
-                let active = colorFilterVerified && containsClarity ? "Filter active" : (colorFilterActive && containsClarity ? "Filter accepted" : "Waiting for filter")
-                colorStatusLabel.text = active + " • spatial resampling, not AI\nSelect cycles; left/right adjusts."
-            }
+            colorStatusLabel.text = clarity == .off
+                ? "GPU grain reduction, detail and upscale.\nSelect to cycle; HDR/DV untouched."
+                : NuvioPictureStatus() + "\nSelect to cycle · Off compares original."
         } else if pendingDolbyVisionOutputRestore {
             colorStatusLabel.text = "Restoring native Dolby Vision…\nRemoving color filters before switching output."
         } else if requiresNativeDolbyVision && dolbyVisionOutputEnabled {
-            colorStatusLabel.text = "Dolby Vision output ON • native playback.\nLeft disables DV output; Select toggles."
+            colorStatusLabel.text = "Native DV · \(core?.nativeDisplayRequestDescription ?? "Waiting for display")\n" + (originalDolbyVisionProfile == 7 ? "P7 → 8.1 · FEL not combined." : "Source metadata protected · no clarity filter.")
         } else if requiresNativeDolbyVision && originalDolbyVisionProfile == 5 {
             colorStatusLabel.text = "DV OFF • Profile 5 has no HDR10 base.\nNative decoder protected; colors may differ."
         } else if !sourceColorMetadataReady {
@@ -2166,13 +2156,9 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
             NuvioVividPreferences.setEnabled(vividEnabled)
             scheduleColorFilterUpdate()
         case 9 where clarityAvailable:
-            let large = (claritySourceSize?.width ?? 0) > 1920 || (claritySourceSize?.height ?? 0) > 1080
-            let ceiling = large ? NuvioClarity.detail.rawValue : NuvioClarity.upscale.rawValue
-            let next = max(0, min(ceiling, clarity.rawValue + direction))
-            clarityMessage = ""
-            clarityRejected = false
+            let next = max(0, min(NuvioClarity.upscale.rawValue, clarity.rawValue + direction))
             clarity = NuvioClarity(rawValue: next) ?? .off
-            scheduleColorFilterUpdate()
+            applyClarityMode()
         case 0 where requiresNativeDolbyVision:
             setDolbyVisionOutputEnabled(direction > 0)
         default: break
@@ -2230,13 +2216,16 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         showPanel()
     }
 
+    private func applyClarityMode() {
+        NuvioPictureSetMode(clarityAvailable ? Int32(clarity.rawValue) : 0)
+    }
+
     private func resetPicture() {
         zoom = 1
         verticalStretch = 1
         horizontalStretch = 1
         clarity = .off
-        clarityMessage = ""
-        clarityRejected = false
+        NuvioPictureReset()
         UserDefaults.standard.set(100, forKey: savedVerticalStretchKey)
         UserDefaults.standard.set(100, forKey: savedHorizontalStretchKey)
         colorSaturation = 1.0
@@ -2270,7 +2259,6 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
                   self.playbackGeneration == generation,
                   self.core === playbackCore else { return }
             let gamma = (try? result.get())?.lowercased() ?? ""
-            let previousGamma = self.clarityGamma
             if !gamma.isEmpty && gamma != "auto" { self.clarityGamma = gamma }
             if self.claritySourceSize == nil, let size = playbackCore.videoSize,
                size.width >= 16, size.height >= 16 { self.claritySourceSize = size }
@@ -2296,9 +2284,10 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
             if self.sourceColorMetadataReady
                 && self.sourceIsHDR == hdr
                 && self.sourceIsDolbyVision == dv {
-                if (dv && self.pictureFiltersBlockedByDolbyVision) || (previousGamma != self.clarityGamma && self.clarity != .off) {
+                if dv && self.pictureFiltersBlockedByDolbyVision {
                     self.scheduleColorFilterUpdate()
                 }
+                self.applyClarityMode()
                 self.updatePictureLabels()
                 return
             }
@@ -2312,6 +2301,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
             self.sourceColorMetadataReady = true
             self.sourceIsHDR = hdr
             self.sourceIsDolbyVision = dv
+            self.applyClarityMode()
             self.updatePictureLabels()
             self.scheduleColorFilterUpdate()
         }
@@ -2340,13 +2330,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
             && !pictureFiltersBlockedByDolbyVision
             && (!sourceIsHDR || experimentalHDRColorBoost)
             && !colorFilterFailed
-        let clarityFilters: [String]
-        if clarityAvailable, !clarityRejected, let size = claritySourceSize {
-            clarityFilters = clarity.filters(width: Int(size.width), height: Int(size.height))
-        } else {
-            clarityFilters = []
-        }
-        let enabled = colorEnabled || !clarityFilters.isEmpty
+        let enabled = colorEnabled
         // MPVKit's pinned FFmpeg supports lutyuv, but its old constant
         // brightness offset also brightened source-encoded black letterbox
         // and pillarbox pixels. Keep their original YUV black levels (SDR
@@ -2355,21 +2339,9 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         // a rectangle overlay that could crop content or clash with zoom.
         // Native display bars are already pure black. Native DV output is
         // protected; compatible DV-to-HDR fallbacks require explicit HDR opt-in.
-        let colorSpec = NuvioBlackBarProtection.videoFilter(
+        let spec = NuvioBlackBarProtection.videoFilter(
             contrast: colorContrast, brightness: colorBrightness,
             saturation: colorSaturation, vivid: vividEnabled)
-        let spec: String
-        if clarityFilters.isEmpty {
-            spec = colorSpec
-        } else {
-            // Keep one named graph and the original LUT; apply cleanup first.
-            let prefix = "@nuvio-color:lavfi=["
-            var chain = clarityFilters
-            if colorEnabled {
-                chain.append(String(colorSpec.dropFirst(prefix.count).dropLast()))
-            }
-            spec = prefix + chain.joined(separator: ",") + "]"
-        }
         let desiredSpec = enabled ? spec : ""
         if colorFilterActive && appliedVideoFilterSpec == desiredSpec {
             updatePictureLabels()
@@ -2399,8 +2371,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
                     guard self.core === playbackCore, self.playbackGeneration == generation else { return }
                     self.colorFilterInFlight = false
                     self.colorFilterFailed = true
-                    self.clarityRejected = true
-                    self.clarityMessage = "Could not clear the video filter. Reopen playback to restore original."
+
                     self.updatePictureLabels()
                 }
             }
@@ -2473,15 +2444,8 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
             self.colorFilterInFlight = false
             if case .failure(let error) = result {
                 self.colorFilterActive = false
-                if !clarityFilters.isEmpty {
-                    // A pinned FFmpeg build might omit a filter. Restore
-                    // previous Vivid/color behavior instead of losing playback.
-                    self.clarityRejected = true
-                    self.clarityMessage = "Clarity rejected by the video renderer. Left/right or Select retries."
-                } else {
-                    self.colorFilterFailed = true
-                    self.experimentalHDRColorBoost = false
-                }
+                self.colorFilterFailed = true
+                self.experimentalHDRColorBoost = false
                 NSLog("[NuvioColor] FFmpeg video filter rejected: %@",
                       error.localizedDescription)
                 self.scheduleColorFilterUpdate()
@@ -2508,7 +2472,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
                               self.core === playbackCore,
                               self.playbackGeneration == generation,
                               self.colorFilterActive, self.appliedVideoFilterSpec == desiredSpec,
-                              (self.colorEffectRequestedForVideo || self.vividEnabled || self.clarity != .off) else { return }
+                              (self.colorEffectRequestedForVideo || self.vividEnabled) else { return }
                         playbackCore.getPropertyAsync("hwdec-current") {
                             [weak self, weak playbackCore] decoderResult in
                             guard let self, let playbackCore,
@@ -2521,12 +2485,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
                             if actual == "videotoolbox" && !self.colorFilterVerified {
                                 // A named graph reported active is stronger evidence than
                                 // a transient hwdec-current value from decoder negotiation.
-                                if !clarityFilters.isEmpty {
-                                    self.clarityRejected = true
-                                    self.clarityMessage = "Decoder cannot apply clarity; previous picture restored."
-                                } else {
-                                    self.colorFilterFailed = true
-                                }
+                                self.colorFilterFailed = true
                                 self.experimentalHDRColorBoost = false
                                 self.colorEffectRequestedForVideo = false
                                 self.scheduleColorFilterUpdate()
@@ -2652,8 +2611,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
                 if selectedPictureControl == 8 {
                     toggleVivid()
                 } else if selectedPictureControl == 9 {
-                    let large = (claritySourceSize?.width ?? 0) > 1920 || (claritySourceSize?.height ?? 0) > 1080
-                    let ceiling = large ? NuvioClarity.detail.rawValue : NuvioClarity.upscale.rawValue
+                    let ceiling = NuvioClarity.upscale.rawValue
                     changePictureValue(clarity.rawValue >= ceiling ? -ceiling : 1)
                 } else if selectedPictureControl == 0 {
                     toggleDolbyVisionOutput()
@@ -5843,6 +5801,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
             sourceIsDolbyVision = true
             sourceIsHDR = true
             sourceColorMetadataReady = true
+            NuvioPictureReset()
             if pictureFiltersBlockedByDolbyVision {
                 experimentalHDRColorBoost = false
                 vividEnabled = false
@@ -5900,6 +5859,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         // writers once a second. Only actual writes count toward DISK MB/s.
         if Date().timeIntervalSince(lastCacheUIUpdate) >= 1.0 {
             lastCacheUIUpdate = Date()
+            if toolPanel == .picture { updatePictureLabels() }
             // This mpv property is the INPUT/network bytes per second,
             // not the tiny thumbnail JPEG write rate.
             if let playingCore = core {

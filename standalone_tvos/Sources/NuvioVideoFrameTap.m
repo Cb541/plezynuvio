@@ -205,20 +205,34 @@ static void nuvio_process_sample(id receiver, CMSampleBufferRef sample, bool via
     });
 }
 
-static void nuvio_renderer_enqueue(id receiver, SEL selector,
-                                    CMSampleBufferRef sample)
+// A layer may forward to its renderer on the same thread. Process only
+// the outermost matching enqueue, and always observe the original sample
+// for the existing thumbnail cache.
+static _Thread_local unsigned sPictureEnqueueDepth;
+static CMSampleBufferRef nuvio_enhanced_sample(id receiver, CMSampleBufferRef sample, BOOL viaLayer) {
+    uintptr_t target = viaLayer ? atomic_load(&sTargetLayer) : atomic_load(&sTargetRenderer);
+    if (sPictureEnqueueDepth || !target || target != (uintptr_t)(__bridge void *)receiver) return NULL;
+    return NuvioPictureCopyProcessedSample(sample);
+}
+static void nuvio_renderer_enqueue(id receiver, SEL selector, CMSampleBufferRef sample)
 {
-    // Apple's original method always runs. Never block/drop playback frames.
+    CMSampleBufferRef processed = nuvio_enhanced_sample(receiver, sample, NO);
+    sPictureEnqueueDepth++;
     ((void (*)(id, SEL, CMSampleBufferRef))sOriginalRendererEnqueue)(
-        receiver, selector, sample);
+        receiver, selector, processed ?: sample);
+    sPictureEnqueueDepth--;
+    if (processed) CFRelease(processed);
     nuvio_process_sample(receiver, sample, false);
 }
 
-static void nuvio_layer_enqueue(id receiver, SEL selector,
-                                 CMSampleBufferRef sample)
+static void nuvio_layer_enqueue(id receiver, SEL selector, CMSampleBufferRef sample)
 {
+    CMSampleBufferRef processed = nuvio_enhanced_sample(receiver, sample, YES);
+    sPictureEnqueueDepth++;
     ((void (*)(id, SEL, CMSampleBufferRef))sOriginalLayerEnqueue)(
-        receiver, selector, sample);
+        receiver, selector, processed ?: sample);
+    sPictureEnqueueDepth--;
+    if (processed) CFRelease(processed);
     nuvio_process_sample(receiver, sample, true);
 }
 
@@ -341,6 +355,7 @@ void NuvioFrameTapSetPaused(BOOL paused)
 
 void NuvioFrameTapStop(void)
 {
+    NuvioPictureReset();
     atomic_store_explicit(&sTargetRenderer, 0, memory_order_release);
     atomic_store_explicit(&sTargetLayer, 0, memory_order_release);
     atomic_store(&sIsPaused, true);

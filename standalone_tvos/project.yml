@@ -25,8 +25,8 @@ targets:
       properties:
         CFBundleDisplayName: Nuvio Player
         CFBundleName: Nuvio Player
-        CFBundleShortVersionString: "1.1.16"
-        CFBundleVersion: "24"
+        CFBundleShortVersionString: "1.1.17"
+        CFBundleVersion: "25"
         CFBundleURLTypes:
           - CFBundleURLName: com.cb541.nuvio.player
             CFBundleURLSchemes:
@@ -50,7 +50,7 @@ targets:
         SWIFT_VERSION: "5.9"
         SWIFT_OBJC_BRIDGING_HEADER: Sources/FFmpegThumbnailBridge.h
         LIBRARY_SEARCH_PATHS: "$(inherited) $(SRCROOT)/RustThumbnails/native/target/aarch64-apple-tvos/release"
-        OTHER_LDFLAGS: "$(inherited) -lnuvio_tvos_thumbnails -framework Security -framework SystemConfiguration -framework CoreFoundation -framework CFNetwork -lc++"
+        OTHER_LDFLAGS: "$(inherited) -lnuvio_tvos_thumbnails -framework Security -framework SystemConfiguration -framework CoreFoundation -framework CFNetwork -framework Metal -lc++"
         CLANG_ENABLE_MODULES: NO
         TARGETED_DEVICE_FAMILY: "3"
         ENABLE_BITCODE: NO

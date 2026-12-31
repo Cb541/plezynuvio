@@ -20,10 +20,10 @@ permissions:
 
 jobs:
   tvos:
-    # Alternate standard hosted image after repeated runner assignment failures.
-    runs-on: macos-15
+    # Standard Xcode 27 Apple Silicon image; separate from the older macOS images.
+    runs-on: xcode-27
     env:
-      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+      DEVELOPER_DIR: /Applications/Xcode.app/Contents/Developer
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4

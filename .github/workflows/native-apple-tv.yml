@@ -80,6 +80,10 @@ jobs:
           swiftc standalone_tvos/Sources/NuvioSpatialAudioPolicy.swift \
             standalone_tvos/Tests/SpatialAudio/main.swift -o /tmp/nuvio-spatial-audio-test
           /tmp/nuvio-spatial-audio-test
+          swiftc -parse-as-library standalone_tvos/Sources/NuvioSpatialAudioPolicy.swift \
+            standalone_tvos/Sources/NuvioSpatialPacketQueue.swift \
+            standalone_tvos/Tests/SpatialQueue/main.swift -o /tmp/nuvio-spatial-queue-test
+          /tmp/nuvio-spatial-queue-test
           python3 standalone_tvos/Tests/RecentLayout/test_layout.py
 
       - name: Install XcodeGen

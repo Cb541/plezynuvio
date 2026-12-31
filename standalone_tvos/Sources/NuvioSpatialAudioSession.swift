@@ -10,6 +10,7 @@ protocol NuvioSpatialSession: AnyObject {
     var ready: Bool { get }
     var running: Bool { get }
     var queuedSeconds: Double { get }
+    var compressedSeconds: Double { get }
     var activatorRunning: Bool { get }
     func prepare(at second: Double)
     func synchronize(to second: Double, playing: Bool) -> Bool
@@ -41,6 +42,7 @@ final class NuvioSpatialAudioSession: NuvioSpatialSession {
     private var synchronizer: AVSampleBufferRenderSynchronizer?
     private var activator: AtmosOutputActivator?
     private var renderer: SpatialAudioRenderer?
+    private var packetQueue: NuvioSpatialPacketQueue?
     private var feed: Task<Void, Never>?
     private var monitor: Task<Void, Never>?
     private var operation = 0
@@ -53,6 +55,7 @@ final class NuvioSpatialAudioSession: NuvioSpatialSession {
     private(set) var ready = false
     private(set) var running = false
     private(set) var queuedSeconds = 0.0
+    private(set) var compressedSeconds = 0.0
     var activatorRunning: Bool { activator?.isActive ?? false }
 
     init(url: URL, sourceID: UInt64?, title: String?, language: String?,
@@ -72,6 +75,8 @@ final class NuvioSpatialAudioSession: NuvioSpatialSession {
         let generation = operation
         let start = CMTime(seconds: max(0, second), preferredTimescale: 48000)
         let startedAt = ProcessInfo.processInfo.systemUptime
+        let queue = NuvioSpatialPacketQueue()
+        packetQueue = queue
         bufferPolicy = NuvioSpatialBufferPolicy(now: startedAt)
         feed = Task { [weak self] in
             guard let self else { return }
@@ -131,12 +136,33 @@ final class NuvioSpatialAudioSession: NuvioSpatialSession {
                 self.activator = atmosphere
                 try await audio.begin(at: start)
                 guard self.operation == generation, !Task.isCancelled else { return }
-                for try await packet in source.packets(of: selected, from: start) {
-                    try Task.checkCancellation()
-                    guard self.operation == generation else { return }
-                    try await audio.enqueue(packet.data, time: packet.time)
+                // Demux and decode on separate child tasks, outside the UI
+                // actor. Each decoder call gets an ordered batch of access
+                // units; the next one waits for native renderer capacity.
+                try await withThrowingTaskGroup(of: Void.self) { group in
+                    group.addTask(priority: .userInitiated) {
+                        var batcher = NuvioSpatialBatcher()
+                        for try await packet in source.packets(of: selected, from: start) {
+                            try Task.checkCancellation()
+                            if let batch = batcher.append(packet.data, at: packet.time.seconds) {
+                                try await queue.append(batch)
+                            }
+                        }
+                        if let batch = batcher.finish() { try await queue.append(batch) }
+                        await queue.finish()
+                    }
+                    group.addTask(priority: .userInitiated) {
+                        while let batch = try await queue.next() {
+                            try Task.checkCancellation()
+                            try await audio.enqueue(batch.bytes,
+                                time: CMTime(seconds: batch.firstTime, preferredTimescale: 1_000_000_000))
+                        }
+                        try await audio.endOfStream()
+                    }
+                    // A producer error cancels a waiting consumer and vice
+                    // versa. No obsolete packet survives a canceled seek.
+                    while let _ = try await group.next() {}
                 }
-                try await audio.endOfStream()
                 guard self.operation == generation, !Task.isCancelled else { return }
                 self.feedEnded = true
             } catch {
@@ -150,33 +176,40 @@ final class NuvioSpatialAudioSession: NuvioSpatialSession {
         monitor = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self, self.operation == generation else { return }
-                let uptime = ProcessInfo.processInfo.systemUptime
                 if let audio = self.renderer {
                     let queued = await audio.queuedAhead
                     let available = queued.seconds
                     let readyToStart = await audio.isReadyToPlay
                     let status = await audio.renderingStatus
+                    let reservoir = await queue.snapshot()
+                    let uptime = ProcessInfo.processInfo.systemUptime
                     guard self.operation == generation, !Task.isCancelled else { return }
                     self.queuedSeconds = available.isFinite ? max(0, available) : 0
+                    self.compressedSeconds = reservoir.seconds
                     if status == .failed || self.activator?.error != nil {
                         self.fail("Apple spatial audio renderer rejected the stream.")
                         return
                     }
                     let action = self.bufferPolicy.observe(queued: self.queuedSeconds,
                         rendererReady: readyToStart, running: self.running,
-                        final: self.feedEnded, now: uptime)
+                        final: self.feedEnded, now: uptime, compressedAhead: reservoir.seconds,
+                        producerEnded: reservoir.ended, reservoirFull: reservoir.saturated)
                     switch action {
                     case .none: break
                     case .ready:
                         self.ready = true
+                        NSLog("[NuvioSpatial] ready: %.2fs rendered, %.2fs compressed", self.queuedSeconds, self.compressedSeconds)
                         self.lastAudioHealth = uptime
                         self.onReady()
                     case .refill:
+                        NSLog("[NuvioSpatial] refill: %.2fs rendered, %.2fs compressed", self.queuedSeconds, self.compressedSeconds)
                         self.ready = false
                         self.suspend()
                         self.onBuffering()
                     case .exhausted:
-                        self.fail("Spatial audio repeatedly ran out of buffered audio.")
+                        self.fail(reservoir.seconds > 2 ?
+                            "TrueHD conversion could not keep up with playback." :
+                            "TrueHD audio delivery could not keep up with playback.")
                         return
                     case .timeout:
                         self.fail("Spatial audio buffer could not refill in time.")
@@ -186,7 +219,7 @@ final class NuvioSpatialAudioSession: NuvioSpatialSession {
                         self.fail("The native Atmos output activator did not start.")
                         return
                     }
-                } else if uptime - startedAt > 25 {
+                } else if ProcessInfo.processInfo.systemUptime - startedAt > 38 {
                     self.fail("Spatial audio preparation timed out.")
                     return
                 }
@@ -254,12 +287,14 @@ final class NuvioSpatialAudioSession: NuvioSpatialSession {
         monitor?.cancel()
         feed = nil
         monitor = nil
+        packetQueue = nil
         activator = nil
         renderer = nil
         synchronizer = nil
         ready = false
         running = false
         queuedSeconds = 0
+        compressedSeconds = 0
         feedEnded = false
         bufferPolicy.suspendLowWater()
     }

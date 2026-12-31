@@ -332,6 +332,10 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
     private var spatialRefillAwaitingPause = false
     private var spatialResumeAfterHold = false
     private var spatialSeekRecovery = NuvioSpatialSeekRecovery()
+    // Audio can prime at the exact committed target while MPV lands video.
+    // Never release the hold until the real video timestamp is verified.
+    private var spatialWarmSeekTarget: Double?
+    private var spatialWarmSeekStartedAt: Double?
     private var spatialMPVSeeking = false
     private var spatialCachePaused = false
     private var spatialLastUIUpdate: TimeInterval = 0
@@ -1527,6 +1531,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
                     self.committedSeekDate = nil
                     self.currentSeconds = max(0, measured)
                     self.refreshLabels()
+                    if self.spatialPhase != .off { self.refreshSpatialAudio() }
                 }
                 if self.waitingForFirstFrame {
                     PlayerStartupDiagnostics.mark("mpv-first-frame-ready")
@@ -2892,9 +2897,14 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         currentSeconds = dest
         committedSeekTarget = dest
         committedSeekDate = Date()
+        invalidateSpatialWarmSeek()
         deferSpatialPreparationForSeek()
         holdSpatialForCommittedSeek(core, resume: false)
-        core.command(["seek", String(format: "%.3f", dest), "absolute"])
+        // For a proven spatial session, exact video landing permits audio
+        // preparation to overlap video seeking instead of following it.
+        let seekMode = spatialPhase == .off ? "absolute" : "absolute+exact"
+        warmSpatialSeek(at: dest)
+        core.command(["seek", String(format: "%.3f", dest), seekMode])
         refreshLabels()
     }
 
@@ -3975,6 +3985,8 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
                     // A render failure racing a seek may belong to a now
                     // obsolete timeline. Try the final position once instead.
                     if self.spatialSeekOutstanding || self.spatialSeekRecovery.pending {
+                        self.spatialWarmSeekTarget = nil
+                        self.spatialWarmSeekStartedAt = nil
                         self.deferSpatialPreparationForSeek()
                         return
                     }
@@ -4004,6 +4016,58 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         core.setProperty("pause", value: "yes")
     }
 
+    private func invalidateSpatialWarmSeek() {
+        guard spatialWarmSeekTarget != nil else { return }
+        spatialWarmSeekTarget = nil
+        spatialWarmSeekStartedAt = nil
+        spatialPreparationID += 1
+        spatialSession?.cancelPreparation()
+    }
+
+    private func warmSpatialSeek(at video: Double) {
+        guard spatialActivatedOnce, spatialPCMDisabled, spatialHolding,
+              spatialSeekRecovery.pending, let session = spatialSession,
+              video.isFinite else { return }
+        let target = NuvioSpatialAudioPolicy.presentationTime(video: video, delayMs: audioDelayMs)
+        spatialWarmSeekTarget = target
+        spatialWarmSeekStartedAt = ProcessInfo.processInfo.systemUptime
+        session.prepare(at: target, fastSeek: true)
+        audioSettingsMessage = "Seeking… preparing TrueHD audio alongside video"
+        refreshAudioSettingsRows()
+    }
+
+    /// Only reuse prepared audio when MPV confirms its destination. The
+    /// tolerance is small enough to keep sound and picture aligned; on a
+    /// different keyframe, re-prime from the actual position using the cache.
+    private func finishWarmSpatialSeekIfPossible(_ core: MpvPlayerCore) -> Bool {
+        guard let target = spatialWarmSeekTarget, let session = spatialSession else { return false }
+        let actual = NuvioSpatialAudioPolicy.presentationTime(video: core.timePos, delayMs: audioDelayMs)
+        let now = ProcessInfo.processInfo.systemUptime
+        guard abs(actual - target) <= 0.16,
+              now - (spatialWarmSeekStartedAt ?? now) < 40 else {
+            invalidateSpatialWarmSeek()
+            return false
+        }
+        spatialWarmSeekTarget = nil
+        spatialWarmSeekStartedAt = nil
+        spatialSeekRecovery.reset()
+        let operation = spatialOperation
+        let preparationID = spatialPreparationID
+        if session.ready {
+            finishSpatialPreparation(core)
+        } else {
+            audioSettingsMessage = "Resuming TrueHD Atmos after seek…"
+            refreshAudioSettingsRows()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 40) { [weak self, weak core] in
+                guard let self, let core, self.core === core,
+                      self.spatialOperation == operation, self.spatialPreparationID == preparationID,
+                      self.spatialHolding, !self.spatialSeekRecovery.pending else { return }
+                self.failSpatialAudio(message: "TrueHD audio seek timed out.")
+            }
+        }
+        return true
+    }
+
     private func deferSpatialPreparationForSeek() {
         guard spatialPhase != .off else { return }
         let first = spatialSeekRecovery.interrupt(now: ProcessInfo.processInfo.systemUptime)
@@ -4030,6 +4094,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         if spatialSeekRecovery.pending {
             guard spatialSeekRecovery.canRestart(now: ProcessInfo.processInfo.systemUptime,
                                                  seeking: false) else { return }
+            if finishWarmSpatialSeekIfPossible(core) { return }
         } else if spatialHolding {
             return
         }
@@ -4243,6 +4308,8 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         spatialAppliedCacheSeconds = nil
         spatialReadAhead = NuvioSpatialReadAheadPolicy()
         spatialClockRestarts.reset()
+        spatialWarmSeekTarget = nil
+        spatialWarmSeekStartedAt = nil
         spatialTrackID = nil
         spatialSeekRecovery.reset()
         spatialPreparationID += 1
@@ -4864,6 +4931,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
                 "Status  " + spatialOutputStatus,
                 "Buffers  " + buffered,
                 "Recoveries  " + String(spatialSession?.refillCount ?? 0) + " in current timeline",
+                "Last seek  " + (spatialSession?.lastSeekInfo ?? "—"),
                 "Clock delta  " + (clockDelta ?? "Not measuring")
             ])
         }
@@ -5091,6 +5159,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         seekCommitTimer = nil
         guard let seconds = targetSeconds, let seekCore = core else { return }
         if resumeAfter && spatialHolding { spatialResumeAfterHold = true }
+        invalidateSpatialWarmSeek()
         deferSpatialPreparationForSeek()
         holdSpatialForCommittedSeek(seekCore, resume: resumeAfter)
 
@@ -5149,7 +5218,9 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         thumbs.cancelAndDrain { [weak self, weak seekCore] in
             guard let self, let seekCore, self.core === seekCore,
                   operation == self.seekCommitOperationID else { return }
-            seekCore.commandAsync(["seek", String(format: "%.3f", seconds), "absolute"]) {
+            let seekMode = self.spatialPhase == .off ? "absolute" : "absolute+exact"
+            self.warmSpatialSeek(at: seconds)
+            seekCore.commandAsync(["seek", String(format: "%.3f", seconds), seekMode]) {
                 [weak self, weak seekCore] result in
                 guard let self, let seekCore, self.core === seekCore,
                       operation == self.seekCommitOperationID else { return }
@@ -5176,6 +5247,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
 
     private func scheduleFrames() {
         guard let seconds = targetSeconds else { return }
+        invalidateSpatialWarmSeek()
         deferSpatialPreparationForSeek()
         explicitChromeHidden = false
         previewIsVisible = true

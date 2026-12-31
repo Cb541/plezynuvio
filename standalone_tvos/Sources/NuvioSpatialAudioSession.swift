@@ -20,6 +20,7 @@ protocol NuvioSpatialSession: AnyObject {
     var waitingForVideoClock: Bool { get }
     var refilling: Bool { get }
     var refillCount: Int { get }
+    var lastSeekInfo: String? { get }
     func prepare(at second: Double, fastSeek: Bool)
     func synchronize(to second: Double, playing: Bool) -> Bool
     func suspend()
@@ -51,6 +52,9 @@ final class NuvioSpatialAudioSession: NuvioSpatialSession {
     private var activator: AtmosOutputActivator?
     private var renderer: SpatialAudioRenderer?
     private var packetQueue: NuvioSpatialPacketQueue?
+    private var producer: Task<Void, Never>?
+    private var sourceGeneration: Int?
+    private(set) var lastSeekInfo: String?
     private var feed: Task<Void, Never>?
     private var monitor: Task<Void, Never>?
     private var operation = 0
@@ -93,13 +97,12 @@ final class NuvioSpatialAudioSession: NuvioSpatialSession {
     }
 
     func prepare(at second: Double, fastSeek: Bool) {
-        resetTimeline()
+        // Keep the HDMI activator attached across seeks. begin(at:) is the
+        // library's supported way to flush the old APAC timeline.
+        resetTimeline(keepingPipeline: fastSeek)
         let generation = operation
         let start = CMTime(seconds: max(0, second), preferredTimescale: 48000)
         let startedAt = ProcessInfo.processInfo.systemUptime
-        let queue = NuvioSpatialPacketQueue()
-        packetQueue = queue
-        bufferPolicy = NuvioSpatialBufferPolicy(now: startedAt, fastSeek: fastSeek)
         feed = Task { [weak self] in
             guard let self else { return }
             do {
@@ -141,59 +144,95 @@ final class NuvioSpatialAudioSession: NuvioSpatialSession {
                     self.track = selected
                 }
                 guard self.operation == generation, !Task.isCancelled else { return }
-                try await input.begin(generation: generation, fastSeek: fastSeek)
-                guard self.operation == generation, !Task.isCancelled else {
-                    await input.cancel(generation: generation)
-                    return
+                let queue: NuvioSpatialPacketQueue
+                let epoch: Int
+                let cached: Bool
+                if fastSeek, let existing = self.packetQueue,
+                   let cachedEpoch = await existing.seek(to: start.seconds) {
+                    guard self.operation == generation, !Task.isCancelled else { return }
+                    queue = existing
+                    epoch = cachedEpoch
+                    cached = true
+                } else {
+                    guard self.operation == generation, !Task.isCancelled else { return }
+                    self.stopProducer()
+                    let fresh = NuvioSpatialPacketQueue()
+                    try await input.begin(generation: generation, fastSeek: fastSeek)
+                    guard self.operation == generation, !Task.isCancelled else {
+                        await input.cancel(generation: generation)
+                        return
+                    }
+                    queue = fresh
+                    epoch = await fresh.newConsumer()
+                    guard self.operation == generation, !Task.isCancelled else {
+                        await input.cancel(generation: generation)
+                        return
+                    }
+                    self.packetQueue = fresh
+                    self.sourceGeneration = generation
+                    cached = false
+                    // Keep the parser running across cached seeks. Only a
+                    // cache miss restarts its validated HTTP byte source.
+                    self.producer = Task.detached(priority: .userInitiated) {
+                        do {
+                            var batcher = NuvioSpatialBatcher()
+                            for try await packet in source.packets(of: selected, from: start) {
+                                try Task.checkCancellation()
+                                if let batch = batcher.append(packet.data, at: packet.time.seconds,
+                                                             syncPoint: packet.isSyncPoint) {
+                                    try await fresh.append(batch)
+                                }
+                            }
+                            if let batch = batcher.finish() { try await fresh.append(batch) }
+                            await fresh.finish()
+                        } catch {
+                            await fresh.finish(error: error)
+                        }
+                    }
+                }
+                self.bufferPolicy = NuvioSpatialBufferPolicy(now: startedAt, fastSeek: fastSeek,
+                                                             cachedSeek: cached)
+                if fastSeek {
+                    self.lastSeekInfo = cached ? "Cached TrueHD packets" : "Remote TrueHD packets"
+                    NSLog("[NuvioSpatial] seek at %.2fs: %@", second, self.lastSeekInfo ?? "")
                 }
                 if !self.configuredSession {
                     self.previousMode = AVAudioSession.sharedInstance().mode
                     self.configuredSession = true
                     try AtmosOutputActivator.configureAudioSession()
                 }
-                let sync = AVSampleBufferRenderSynchronizer()
+                let sync: AVSampleBufferRenderSynchronizer
+                let audio: SpatialAudioRenderer
+                if let existingSync = self.synchronizer, let existingAudio = self.renderer,
+                   self.activator != nil {
+                    sync = existingSync
+                    audio = existingAudio
+                } else {
+                    sync = AVSampleBufferRenderSynchronizer()
+                    let configuration = APACConfiguration(layout: .sevenOneFour)
+                    audio = try SpatialAudioRenderer(codec: .trueHDAtmos,
+                        configuration: configuration, synchronizer: sync)
+                    self.outputInfo = NuvioSpatialOutputInfo(layout: "7.1.4",
+                        channels: configuration.layout.channelCount, sampleRate: 48000,
+                        targetBitrate: configuration.bitRate)
+                    let atmosphere = AtmosOutputActivator()
+                    atmosphere.attach(to: sync)
+                    self.synchronizer = sync
+                    self.renderer = audio
+                    self.activator = atmosphere
+                }
                 sync.setRate(0, time: start)
-                let configuration = APACConfiguration(layout: .sevenOneFour)
-                let audio = try SpatialAudioRenderer(codec: .trueHDAtmos,
-                    configuration: configuration, synchronizer: sync)
-                self.outputInfo = NuvioSpatialOutputInfo(layout: "7.1.4",
-                    channels: configuration.layout.channelCount, sampleRate: 48000,
-                    targetBitrate: configuration.bitRate)
                 self.rendererState = .waiting
-                let atmosphere = AtmosOutputActivator()
-                atmosphere.attach(to: sync)
-                self.synchronizer = sync
-                self.renderer = audio
-                self.activator = atmosphere
                 try await audio.begin(at: start)
                 guard self.operation == generation, !Task.isCancelled else { return }
-                // Demux and decode on separate child tasks, outside the UI
-                // actor. Each decoder call gets an ordered batch of access
-                // units; the next one waits for native renderer capacity.
-                try await withThrowingTaskGroup(of: Void.self) { group in
-                    group.addTask(priority: .userInitiated) {
-                        var batcher = NuvioSpatialBatcher()
-                        for try await packet in source.packets(of: selected, from: start) {
-                            try Task.checkCancellation()
-                            if let batch = batcher.append(packet.data, at: packet.time.seconds) {
-                                try await queue.append(batch)
-                            }
-                        }
-                        if let batch = batcher.finish() { try await queue.append(batch) }
-                        await queue.finish()
-                    }
-                    group.addTask(priority: .userInitiated) {
-                        while let batch = try await queue.next() {
-                            try Task.checkCancellation()
-                            try await audio.enqueue(batch.bytes,
-                                time: CMTime(seconds: batch.firstTime, preferredTimescale: 1_000_000_000))
-                        }
-                        try await audio.endOfStream()
-                    }
-                    // A producer error cancels a waiting consumer and vice
-                    // versa. No obsolete packet survives a canceled seek.
-                    while let _ = try await group.next() {}
+                self.startMonitoring(audio: audio, queue: queue, generation: generation,
+                                     startedAt: startedAt)
+                while let batch = try await queue.next(consumer: epoch) {
+                    try Task.checkCancellation()
+                    try await audio.enqueue(batch.bytes,
+                        time: CMTime(seconds: batch.firstTime, preferredTimescale: 1_000_000_000))
                 }
+                try await audio.endOfStream()
                 guard self.operation == generation, !Task.isCancelled else { return }
                 self.feedEnded = true
             } catch {
@@ -215,12 +254,16 @@ final class NuvioSpatialAudioSession: NuvioSpatialSession {
                 }
             }
         }
-        // The encoder can block on output capacity while an enqueue is in
-        // flight. Monitor readiness independently to avoid a paused-clock deadlock.
+    }
+
+    // Observe only after begin(at:) has flushed the old timeline. Otherwise
+    // the retained renderer might report the previous seek's samples as ready.
+    private func startMonitoring(audio: SpatialAudioRenderer, queue: NuvioSpatialPacketQueue,
+                                 generation: Int, startedAt: Double) {
         monitor = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self, self.operation == generation else { return }
-                if let audio = self.renderer {
+                do {
                     let queued = await audio.queuedAhead
                     let available = queued.seconds
                     let sampledClock = self.synchronizer?.currentTime().seconds
@@ -255,6 +298,10 @@ final class NuvioSpatialAudioSession: NuvioSpatialSession {
                     case .ready:
                         self.ready = true
                         NSLog("[NuvioSpatial] ready: %.2fs rendered, %.2fs compressed", self.queuedSeconds, self.compressedSeconds)
+                        if let seekInfo = self.lastSeekInfo, !self.bufferPolicy.recovering,
+                           !seekInfo.contains(" · ") {
+                            self.lastSeekInfo = seekInfo + String(format: " · %.2f s audio prep", uptime - startedAt)
+                        }
                         self.lastAudioHealth = uptime
                         self.onReady()
                     case .refill:
@@ -273,11 +320,8 @@ final class NuvioSpatialAudioSession: NuvioSpatialSession {
                         self.fail("The native Atmos output activator did not start.")
                         return
                     }
-                } else if ProcessInfo.processInfo.systemUptime - startedAt > 38 {
-                    self.fail("Spatial audio preparation timed out.")
-                    return
                 }
-                try? await Task.sleep(nanoseconds: 100_000_000)
+                try? await Task.sleep(nanoseconds: self.ready ? 100_000_000 : 50_000_000)
             }
         }
     }
@@ -351,7 +395,9 @@ final class NuvioSpatialAudioSession: NuvioSpatialSession {
     }
 
     func cancelPreparation() {
-        resetTimeline()
+        // The user may be browsing thumbnails or pressing skip repeatedly.
+        // Keep the producer/cache and the Atmos route warm until commit.
+        resetTimeline(keepingPipeline: true)
     }
 
     func stop() {
@@ -367,28 +413,37 @@ final class NuvioSpatialAudioSession: NuvioSpatialSession {
         configuredSession = false
     }
 
-    private func resetTimeline() {
-        let oldGeneration = operation
-        operation += 1
-        if let input = byteSource {
-            Task { await input.cancel(generation: oldGeneration) }
+    private func stopProducer() {
+        producer?.cancel()
+        producer = nil
+        packetQueue = nil
+        if let input = byteSource, let generation = sourceGeneration {
+            Task { await input.cancel(generation: generation) }
         }
+        sourceGeneration = nil
+    }
+
+    private func resetTimeline(keepingPipeline: Bool = false) {
+        operation += 1
         synchronizer?.rate = 0
-        activator?.detach()
         feed?.cancel()
         monitor?.cancel()
         feed = nil
         monitor = nil
-        packetQueue = nil
-        activator = nil
-        renderer = nil
-        synchronizer = nil
+        if !keepingPipeline {
+            stopProducer()
+            activator?.detach()
+            activator = nil
+            renderer = nil
+            synchronizer = nil
+            outputInfo = nil
+            lastSeekInfo = nil
+        }
         ready = false
         running = false
         queuedSeconds = 0
         compressedSeconds = 0
-        outputInfo = nil
-        rendererState = .idle
+        rendererState = keepingPipeline && renderer != nil ? .waiting : .idle
         clockDeltaMs = nil
         clockProgress.reset()
         waitingForVideoClock = false

@@ -155,7 +155,7 @@ struct NuvioSpatialReadAheadPolicy {
 struct NuvioSpatialSeekRecovery {
     private(set) var pending = false
     private var restartAfter: Double = 0
-    static let settleInterval: Double = 0.18
+    static let settleInterval: Double = 0.08
 
     /// True only for the first interruption in a seek burst. Later events
     /// extend the quiet period without repeatedly tearing down the renderer.
@@ -194,9 +194,11 @@ struct NuvioSpatialBufferPolicy {
     private(set) var recovering = false
     private(set) var refillCount = 0
     private let fastSeek: Bool
+    private let cachedSeek: Bool
 
-    init(now: Double, fastSeek: Bool = false) {
+    init(now: Double, fastSeek: Bool = false, cachedSeek: Bool = false) {
         self.fastSeek = fastSeek
+        self.cachedSeek = cachedSeek
         primingSince = now
         lastGrowth = now
     }
@@ -221,13 +223,13 @@ struct NuvioSpatialBufferPolicy {
             // the lighter pre-roll. Initial startup and starvation refill
             // retain their more conservative targets.
             let quick = fastSeek && !recovering
-            let plateau = ahead >= 0.35 && now - lastGrowth >= (quick ? 0.55 : 1.2)
-            let renderTarget = quick ? 0.90 : 2.50
+            let plateau = ahead >= 0.35 && now - lastGrowth >= (quick ? 0.25 : 1.2)
+            let renderTarget = quick ? (cachedSeek ? 0.45 : 0.65) : 2.50
             // A native output queue is often capped below our desired render
             // target. The independent compressed reservoir supplies it even
             // while the decoder is blocked on the native queue.
             let reservoirReady = producerEnded || reservoirFull ||
-                compressedAhead >= (recovering ? 9.0 : (quick ? 2.0 : 5.0))
+                compressedAhead >= (recovering ? 9.0 : (quick ? (cachedSeek ? 0.65 : 1.25) : 5.0))
             // The end of a very short remaining clip need not fill a normal
             // startup buffer; endOfStream has already flushed the encoder.
             if (reservoirReady && rendererReady && (ahead >= renderTarget || plateau)) ||
@@ -292,11 +294,30 @@ struct NuvioSpatialBufferPolicy {
 /// TrueHD is a byte stream of many tiny access units. The renderer only uses
 /// the first input timestamp; batching contiguous units avoids a decoder and
 /// actor hop for every frame while preserving bytes and their original order.
+struct NuvioSpatialPacketSync: Sendable {
+    let offset: Int
+    let time: Double
+    let packetIndex: Int
+}
+
 struct NuvioSpatialPacketBatch: Sendable {
     var bytes: Data
     let firstTime: Double
     var lastTime: Double
     var count: Int
+    var syncPoints: [NuvioSpatialPacketSync] = []
+
+    /// A new TrueHD decoder must start at a major sync, not an arbitrary
+    /// access unit. Preserve exact byte offsets inside normal-sized batches.
+    func starting(at sync: NuvioSpatialPacketSync) -> Self {
+        let offset = sync.offset
+        return Self(bytes: Data(bytes.dropFirst(offset)), firstTime: sync.time,
+                    lastTime: lastTime, count: count - sync.packetIndex,
+                    syncPoints: syncPoints.filter { $0.offset >= offset }.map {
+            NuvioSpatialPacketSync(offset: $0.offset - offset,
+                                   time: $0.time, packetIndex: $0.packetIndex - sync.packetIndex)
+        })
+    }
 }
 
 struct NuvioSpatialBatcher {
@@ -305,19 +326,24 @@ struct NuvioSpatialBatcher {
     static let packetLimit = 144
     static let timeLimit = 0.12
 
-    mutating func append(_ bytes: Data, at time: Double) -> NuvioSpatialPacketBatch? {
+    mutating func append(_ bytes: Data, at time: Double, syncPoint: Bool = false) -> NuvioSpatialPacketBatch? {
         guard !bytes.isEmpty else { return nil }
         if pending != nil,
            pending!.bytes.count + bytes.count <= Self.byteLimit,
            pending!.count < Self.packetLimit,
            time - pending!.firstTime < Self.timeLimit {
+            if syncPoint {
+                pending!.syncPoints.append(.init(offset: pending!.bytes.count, time: time,
+                                                 packetIndex: pending!.count))
+            }
             pending!.bytes.append(bytes)
             pending!.lastTime = max(pending!.lastTime, time)
             pending!.count += 1
             return nil
         }
         let previous = pending
-        pending = NuvioSpatialPacketBatch(bytes: bytes, firstTime: time, lastTime: time, count: 1)
+        pending = NuvioSpatialPacketBatch(bytes: bytes, firstTime: time, lastTime: time, count: 1,
+            syncPoints: syncPoint ? [.init(offset: 0, time: time, packetIndex: 0)] : [])
         return previous
     }
 

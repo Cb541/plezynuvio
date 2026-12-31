@@ -452,7 +452,10 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
     private var infoVideoRows: [String] = []
     private var infoVideoBitrate = "Not reported"
     private var infoValues: [String: String] = [:]
-    private var infoAudioPage = false
+    private var infoPage: NuvioMediaInfoPage = .file
+    private var infoScrollOffset = 0
+    private var infoLastPropertyPoll: TimeInterval = 0
+    private var infoLoadInFlight = false
     private var infoLoadedMode = ""
     private var infoLoadSerial = 0
     private var infoLastRefresh: TimeInterval = 0
@@ -2557,7 +2560,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
                       trackChoices[choiceIndex].id.hasPrefix("setting-") {
                 changeAudioSetting(trackChoices[choiceIndex].id, direction: direction)
             } else if toolPanel == .info {
-                if infoAudioPage != (direction > 0) { toggleMediaAudioDetails() }
+                moveMediaInfoPage(direction)
             } else if toolPanel == .none {
                 if targetSeconds != nil || previewIsVisible || lockedSeekDirection != 0 {
                     // Preview takes priority over toolbar focus. A short click
@@ -2577,6 +2580,8 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
                 selectedPictureControl = max(0, selectedPictureControl - 1)
                 updatePictureLabels()
                 showPanel()
+            } else if toolPanel == .info {
+                scrollMediaInfo(-1)
             } else if toolPanel == .audio || toolPanel == .subtitles {
                 choiceIndex = max(0, choiceIndex - 1)
                 renderTrackPanel()
@@ -2597,6 +2602,8 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
                 selectedPictureControl = (selectedPictureControl + 1) % 10
                 updatePictureLabels()
                 showPanel()
+            } else if toolPanel == .info {
+                scrollMediaInfo(1)
             } else if toolPanel == .audio || toolPanel == .subtitles {
                 choiceIndex = min(max(0, trackChoices.count - 1), choiceIndex + 1)
                 renderTrackPanel()
@@ -2622,7 +2629,7 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
             } else if toolPanel == .audio || toolPanel == .subtitles {
                 chooseSelectedTrack()
             } else if toolPanel == .info {
-                toggleMediaAudioDetails()
+                moveMediaInfoPage(1, wrap: true)
             } else if lockedSeekDirection != 0 {
                 // Seek confirmation outranks toolbar focus on the same click.
                 finishLockedSeek(commit: true, resumeWhenCommitted: true)
@@ -3174,7 +3181,10 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         let request = trackRefreshID
         if toolbarIndex == 2 {
             toolPanel = .info
-            infoAudioPage = false
+            infoPage = .file
+            infoScrollOffset = 0
+            infoLastPropertyPoll = 0
+            infoLoadInFlight = false
             infoVideoRows = []
             infoValues = [:]
             infoVideoBitrate = "Not reported"
@@ -3203,12 +3213,14 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         trackPanel.isHidden = false
         trackFooter.isHidden = toolPanel != .audio && toolPanel != .info
         if toolPanel == .info {
-            trackTitle.text = infoAudioPage ? "Audio details" : "File information"
+            trackTitle.text = infoPage.title
+            infoScrollOffset = max(0, min(infoScrollOffset, max(0, infoRows.count - trackLabels.count)))
             trackFooter.text = mediaInfoFooter
             for i in trackLabels.indices {
-                trackRowViews[i].isHidden = i >= infoRows.count
+                let index = i + infoScrollOffset
+                trackRowViews[i].isHidden = index >= infoRows.count
                 trackRowViews[i].backgroundColor = .clear
-                trackLabels[i].text = i < infoRows.count ? infoRows[i] : ""
+                trackLabels[i].text = index < infoRows.count ? infoRows[index] : ""
                 trackLabels[i].textColor = .white.withAlphaComponent(0.86)
                 trackValueLabels[i].text = ""
             }
@@ -4807,22 +4819,46 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
     }
 
     private var mediaInfoFooter: String {
-        if infoAudioPage {
+        if infoPage == .audio {
             let route = AVAudioSession.sharedInstance().currentRoute.outputs.map { $0.portName }.joined(separator: ", ")
             let note = spatialPhase != .off || nativeDolbyRequested
                 ? "Receiver format: check the soundbar." : "Decoded audio output."
-            return (route.isEmpty ? "" : "Route: " + route + " · ") + note + "\nSelect / Left: file information · Back: close"
+            return (route.isEmpty ? "" : "Route: " + route + " · ") + note + "\n" +
+                infoPage.navigationHint + (infoRows.count > trackLabels.count ? "\nUp / Down: more audio details" : "")
+        }
+        if infoPage.isPicture {
+            let note: String
+            switch infoPage {
+            case .pictureFormat: note = "Decoded values; submitted buffers are not the HDMI signal."
+            case .pictureColor: note = "Mastering values are metadata, not measured TV brightness."
+            case .picturePlayback: note = "Display mode is a request. Verify the TV's format indicator."
+            default: note = ""
+            }
+            return note + "\n" + infoPage.navigationHint
         }
         let status = spatialPhase != .off ? spatialOutputStatus :
             (nativeDolbyRequested ? (nativeDolbyVerified ? "Native DD+ negotiated" : "Negotiating DD+") :
                 (spatialLastFailure == nil ? "Decoded PCM" : "PCM fallback"))
-        return status + "\nSelect / Right: detailed audio"
+        return status + "\n" + infoPage.navigationHint
     }
 
-    private func toggleMediaAudioDetails() {
+    private func moveMediaInfoPage(_ direction: Int, wrap: Bool = false) {
         guard toolPanel == .info else { return }
-        infoAudioPage.toggle()
+        let page = infoPage.moved(direction, wrap: wrap)
+        guard page != infoPage else { showPanel(); return }
+        infoPage = page
+        infoScrollOffset = 0
         updateMediaInfoRows()
+        renderTrackPanel()
+        if page.isPicture && !infoLoadInFlight {
+            loadMediaInfo(request: trackRefreshID)
+        }
+        showPanel()
+    }
+
+    private func scrollMediaInfo(_ direction: Int) {
+        guard toolPanel == .info else { return }
+        infoScrollOffset = max(0, min(max(0, infoRows.count - trackLabels.count), infoScrollOffset + direction))
         renderTrackPanel()
         showPanel()
     }
@@ -4832,9 +4868,13 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         let now = ProcessInfo.processInfo.systemUptime
         guard now - infoLastRefresh >= 0.8 else { return }
         infoLastRefresh = now
-        if infoLoadedMode != mediaAudioModeKey {
+        // Picture drops/bitrate and decoder status change while the film
+        // plays. Poll only while this panel is open, never on every frame.
+        if !infoLoadInFlight &&
+            (infoLoadedMode != mediaAudioModeKey || (infoPage.isPicture && now - infoLastPropertyPoll >= 4)) {
             loadMediaInfo(request: trackRefreshID)
-        } else if !infoVideoRows.isEmpty {
+        }
+        if !infoVideoRows.isEmpty {
             updateMediaInfoRows()
             renderTrackPanel()
         }
@@ -4915,20 +4955,120 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         ])
     }
 
+    private func pictureInformationRows(_ page: NuvioMediaInfoPage,
+                                        values: [String: String]) -> [String] {
+        typealias P = NuvioPictureInformation
+        guard let core else { return ["Reading picture properties…"] }
+        func value(_ key: String) -> String { P.known(values[key]) ?? "Not reported" }
+        func dimensions(_ w: String, _ h: String) -> String { P.dimensions(values[w], values[h]) }
+        let submitted = NuvioFrameTapVideoInfo()
+        let submittedSize = P.dimensions(submitted["width"], submitted["height"])
+        let pixel = P.known(values["Hardware pixel format"]) ?? P.known(values["Decoded pixel format"])
+        let reportedProfile = Int(values["Dolby Vision"] ?? "") ?? Int(core.doviProfile)
+        let profile = reportedProfile > 0 ? reportedProfile : Int(originalDolbyVisionProfile)
+        let isDV = profile > 0 || requiresNativeDolbyVision
+        let gamma = (values["HDR transfer"] ?? "").lowercased()
+        let isHLG = gamma.contains("arib") || gamma.contains("hlg")
+        let isPQ = gamma.contains("smpte2084") || gamma.contains("pq")
+        let hdrSource: String
+        if isDV { hdrSource = "Dolby Vision" }
+        else if isHLG { hdrSource = "HLG" }
+        else if isPQ { hdrSource = "HDR10 / PQ" }
+        else if sourceColorMetadataReady && sourceIsHDR { hdrSource = "HDR · transfer unknown" }
+        else if P.known(values["HDR transfer"]) != nil && sourceColorMetadataReady {
+            hdrSource = sourceIsHDR ? "HDR" : "SDR"
+        } else { hdrSource = "Not reported" }
+
+        switch page {
+        case .pictureFormat:
+            let rawAspect = P.positive(values["Aspect"]).map { String(format: "%.2f:1", $0) }
+            let aspect = P.known(values["Aspect name"]) ?? rawAspect ?? "Aspect not reported"
+            let decodedSize = dimensions("Width", "Height")
+            let filteredSize = dimensions("Filtered width", "Filtered height")
+            let bitrate = P.positive(values["Video bitrate"]).map { String(format: "%.2f Mbps · estimated", $0 / 1_000_000) } ?? "Not reported"
+            return [
+                "Codec   " + value("Video codec") + " · " + value("Video format"),
+                "Decoded size   " + decodedSize,
+                "Cadence   " + P.fps(values["Frame rate"]) + " · " + aspect,
+                "Decoded format   " + P.pixelLayout(pixel),
+                "Decoder   " + P.decoder(values["Hardware decoder"]),
+                "Video bitrate   " + bitrate,
+                "After MPV filters   " + filteredSize,
+                "Submitted frame   " + submittedSize + (submitted.isEmpty ? "" : " · " + P.pixelLayout(submitted["format"]))
+            ]
+        case .pictureColor:
+            let dvLevel = Int(values["DV level"] ?? "") ?? Int(core.doviLevel)
+            let range = P.colorTag(values["Color range"])
+            let hdrMetadata = isPQ || isDV || isHLG || (sourceColorMetadataReady && sourceIsHDR)
+            let masteringMax = P.nits(values["Mastering max"])
+            let masteringMin = P.nits(values["Mastering min"], allowZero: masteringMax != "Not reported")
+            let mastering = hdrMetadata ? (masteringMax == "Not reported" ? "Not reported" : masteringMin + " – " + masteringMax) : "Not applicable"
+            let light = hdrMetadata ? P.nits(values["MaxCLL"]) + " / " + P.nits(values["MaxFALL"]) : "Not applicable"
+            let dvSource = profile > 0 ? "Profile \(profile)" + (dvLevel > 0 ? " · level \(dvLevel)" : "") : (isDV ? "Profile unreported" : "Not applicable")
+            return [
+                "Source range   " + hdrSource,
+                "Primaries / matrix   " + P.colorTag(values["HDR primaries"]) + " / " + P.colorTag(values["Color matrix"]),
+                "Transfer   " + P.transfer(values["HDR transfer"]),
+                "Signal range   " + range + " · chroma " + value("Chroma location"),
+                "Mastering min / max   " + mastering,
+                "MaxCLL / MaxFALL   " + light,
+                "DV source   " + dvSource,
+                "DV layer   " + P.dvLayerStatus(profile: profile, conversionMode: core.getDvConversionMode())
+            ]
+        case .picturePlayback:
+            let drop = P.known(values["Render drops"]) ?? "—"
+            let decodeDrop = P.known(values["Decoder drops"]) ?? "—"
+            let colorState: String
+            if pictureFiltersBlockedByDolbyVision { colorState = "Native DV protected" }
+            else if colorFilterInFlight { colorState = "Configuring" }
+            else if colorFilterActive { colorState = colorFilterVerified ? "Active" : "Requested" }
+            else { colorState = "Off" }
+            let clarityState = clarityAvailable ? NuvioPictureStatus() : (isDV ? "Bypassed · DV protected" : (sourceIsHDR ? "Bypassed · HDR protected" : "Unavailable"))
+            let dvPath: String
+            if profile == 7 {
+                let converted = core.getDvConversionMode() == "auto" || core.getDvConversionMode() == "dv81"
+                dvPath = converted ? "P7 → P8.1 · RPU converted, no FEL" : "P7 → HDR base · no full FEL"
+            } else if isDV { dvPath = "Native single-layer path" }
+            else { dvPath = "Not applicable" }
+            return [
+                "Display   " + core.nativeDisplayRequestDescription,
+                "DV request   " + core.nativeDVRequestDescription,
+                "DV decode path   " + dvPath,
+                "Renderer   " + value("Video output") + " · " + P.fps(values["Estimated FPS"]),
+                "Dropped frames   " + drop + " render / " + decodeDrop + " decode",
+                "Clarity   " + clarityState,
+                "Color processing   " + colorState,
+                "Geometry   \(Int((zoom * 100).rounded()))% zoom · \(Int((horizontalStretch * 100).rounded()))% H / \(Int((verticalStretch * 100).rounded()))% V"
+            ]
+        default:
+            return []
+        }
+    }
+
     private func updateMediaInfoRows() {
-        guard !infoVideoRows.isEmpty else { return }
-        let audio = mediaAudioLines(values: infoValues)
-        if infoAudioPage { infoRows = audio.details }
-        else {
-            infoRows = infoVideoRows + ["Audio   " + audio.source, "Output  " + audio.output,
-                                        "Bitrate " + infoVideoBitrate]
+        guard !infoVideoRows.isEmpty else {
+            infoRows = ["Reading file properties…"]
+            return
+        }
+        if infoPage.isPicture {
+            infoRows = pictureInformationRows(infoPage, values: infoValues)
+        } else {
+            let audio = mediaAudioLines(values: infoValues)
+            if infoPage == .audio { infoRows = audio.details }
+            else {
+                infoRows = infoVideoRows + ["Audio   " + audio.source, "Output  " + audio.output,
+                                            "Bitrate " + infoVideoBitrate]
+            }
         }
     }
 
     private func loadMediaInfo(request: Int) {
         guard let core else { return }
+        guard !infoLoadInFlight else { return }
         let mode = mediaAudioModeKey
         infoLoadedMode = mode
+        infoLoadInFlight = true
+        infoLastPropertyPoll = ProcessInfo.processInfo.systemUptime
         infoLoadSerial += 1
         let serial = infoLoadSerial
         let keys: [(String, String)] = [
@@ -4953,7 +5093,26 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
             ("Dolby Vision", "current-tracks/video/dolby-vision-profile"),
             ("HDR transfer", "video-params/gamma"),
             ("HDR primaries", "video-params/primaries"),
-            ("Video bitrate", "video-bitrate")
+            ("Video bitrate", "video-bitrate"),
+            ("Hardware decoder", "hwdec-current"),
+            ("Hardware pixel format", "video-params/hw-pixelformat"),
+            ("Decoded pixel format", "video-params/pixelformat"),
+            ("Aspect", "video-params/aspect"),
+            ("Aspect name", "video-params/aspect-name"),
+            ("Filtered width", "video-out-params/w"),
+            ("Filtered height", "video-out-params/h"),
+            ("Color matrix", "video-params/colormatrix"),
+            ("Color range", "video-params/colorlevels"),
+            ("Chroma location", "video-params/chroma-location"),
+            ("Mastering min", "video-params/min-luma"),
+            ("Mastering max", "video-params/max-luma"),
+            ("MaxCLL", "video-params/max-cll"),
+            ("MaxFALL", "video-params/max-fall"),
+            ("DV level", "current-tracks/video/dolby-vision-level"),
+            ("Video output", "current-vo"),
+            ("Estimated FPS", "estimated-vf-fps"),
+            ("Render drops", "frame-drop-count"),
+            ("Decoder drops", "decoder-frame-drop-count")
         ]
         var values = [String: String]()
         let group = DispatchGroup()
@@ -4969,7 +5128,9 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
         group.notify(queue: .main) { [weak self, weak core] in
             guard let self, let core, self.core === core,
                   self.trackRefreshID == request, self.toolPanel == .info,
-                  self.mediaAudioModeKey == mode, self.infoLoadedMode == mode, self.infoLoadSerial == serial else { return }
+                  self.infoLoadSerial == serial else { return }
+            self.infoLoadInFlight = false
+            guard self.mediaAudioModeKey == mode, self.infoLoadedMode == mode else { return }
             let width = values["Width"] ?? "?"
             let height = values["Height"] ?? "?"
             let fps = Double(values["Frame rate"] ?? "").map { String(format: "%.3f fps", $0) } ?? "Unknown"
@@ -4981,7 +5142,9 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
             let dvProfile = reportedProfile > 0
                 ? reportedProfile : Int(self.originalDolbyVisionProfile)
             let isDVSource = dvProfile > 0 || self.originalIsDolbyVision
-            let profileName = dvProfile == 7 ? "Profile 7 → 8.1"
+            let convertedP7 = core.getDvConversionMode() == "auto" || core.getDvConversionMode() == "dv81"
+            let profileName = dvProfile == 7
+                ? (convertedP7 ? "Profile 7 → 8.1" : "Profile 7 · HDR base")
                 : (dvProfile > 0 ? "Profile \(dvProfile)" : "DV source")
             let dvOutputSelected = isDVSource && self.dolbyVisionOutputEnabled
                 && core.hdrEnabled
@@ -5003,7 +5166,8 @@ final class NativePlayerViewController: UIViewController, MpvPlayerDelegate, UIG
             } else if isDVSource && self.pendingDolbyVisionOutputRestore {
                 hdr = "Dolby Vision (restoring)"
             } else if dvOutputSelected {
-                hdr = "PQ (Dolby Vision)"
+                hdr = gamma.contains("arib") || gamma.contains("hlg")
+                    ? "HLG (Dolby Vision)" : "Dolby Vision (requested)"
             } else if gamma.contains("arib") || gamma.contains("hlg") {
                 hdr = "HLG" + (primaries.contains("2020") ? " · BT.2020" : "")
             } else if isDVSource {

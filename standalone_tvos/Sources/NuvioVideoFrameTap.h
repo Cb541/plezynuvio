@@ -35,4 +35,8 @@ uint64_t NuvioFrameTapMatchedCount(void);
 uint64_t NuvioFrameTapMissingPixelCount(void);
 uint64_t NuvioFrameTapConvertFailureCount(void);
 
+/// Last decoded buffer submitted to the actual renderer, after optional GPU
+/// enhancement. No claim about final HDMI signal or display presentation.
+NSDictionary<NSString *, NSString *> *NuvioFrameTapVideoInfo(void);
+
 NS_ASSUME_NONNULL_END

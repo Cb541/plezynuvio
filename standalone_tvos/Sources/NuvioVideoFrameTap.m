@@ -35,6 +35,9 @@ static atomic_uint_fast64_t sMissingPixelCount;
 static atomic_uint_fast64_t sImageCount;
 static atomic_uint_fast64_t sCallbackCount;
 static atomic_uint_fast64_t sConvertFailures;
+// One coherent snapshot: OSType (upper 32 bits), width and height (16 each).
+// No reads of pixel data, allocations, or additional color transformations.
+static atomic_uint_fast64_t sLastSubmittedFrame;
 static atomic_bool sInFlight;
 static dispatch_queue_t sConvertQueue;
 
@@ -214,9 +217,47 @@ static CMSampleBufferRef nuvio_enhanced_sample(id receiver, CMSampleBufferRef sa
     if (sPictureEnqueueDepth || !target || target != (uintptr_t)(__bridge void *)receiver) return NULL;
     return NuvioPictureCopyProcessedSample(sample);
 }
+static void nuvio_record_submitted(id receiver, CMSampleBufferRef sample, BOOL viaLayer) {
+    uintptr_t target = viaLayer ? atomic_load(&sTargetLayer) : atomic_load(&sTargetRenderer);
+    if (!sample || !target || target != (uintptr_t)(__bridge void *)receiver) return;
+    CVPixelBufferRef frame = CMSampleBufferGetImageBuffer(sample);
+    if (!frame) {
+        atomic_store(&sLastSubmittedFrame, 0);
+        return;
+    }
+    size_t w = CVPixelBufferGetWidth(frame);
+    size_t h = CVPixelBufferGetHeight(frame);
+    if (!w || !h || w > UINT16_MAX || h > UINT16_MAX) return;
+    uint64_t packed = ((uint64_t)CVPixelBufferGetPixelFormatType(frame) << 32) |
+        ((uint64_t)w << 16) | (uint64_t)h;
+    atomic_store_explicit(&sLastSubmittedFrame, packed, memory_order_release);
+}
+
+NSDictionary<NSString *, NSString *> *NuvioFrameTapVideoInfo(void) {
+    uint64_t packed = atomic_load_explicit(&sLastSubmittedFrame, memory_order_acquire);
+    if (!packed) return @{};
+    uint32_t fourcc = (uint32_t)(packed >> 32);
+    char str[] = {(char)(fourcc >> 24), (char)(fourcc >> 16),
+                  (char)(fourcc >> 8), (char)fourcc, 0};
+    NSString *format = nil;
+    if ((unsigned char)str[0] >= 32 && (unsigned char)str[0] <= 126 &&
+        (unsigned char)str[1] >= 32 && (unsigned char)str[1] <= 126 &&
+        (unsigned char)str[2] >= 32 && (unsigned char)str[2] <= 126 &&
+        (unsigned char)str[3] >= 32 && (unsigned char)str[3] <= 126) {
+        format = [NSString stringWithUTF8String:str];
+    }
+    if (!format) format = [NSString stringWithFormat:@"0x%08x", fourcc];
+    return @{
+        @"width": [NSString stringWithFormat:@"%llu", (unsigned long long)((packed >> 16) & 0xffff)],
+        @"height": [NSString stringWithFormat:@"%llu", (unsigned long long)(packed & 0xffff)],
+        @"format": format
+    };
+}
+
 static void nuvio_renderer_enqueue(id receiver, SEL selector, CMSampleBufferRef sample)
 {
     CMSampleBufferRef processed = nuvio_enhanced_sample(receiver, sample, NO);
+    nuvio_record_submitted(receiver, processed ?: sample, NO);
     sPictureEnqueueDepth++;
     ((void (*)(id, SEL, CMSampleBufferRef))sOriginalRendererEnqueue)(
         receiver, selector, processed ?: sample);
@@ -228,6 +269,7 @@ static void nuvio_renderer_enqueue(id receiver, SEL selector, CMSampleBufferRef 
 static void nuvio_layer_enqueue(id receiver, SEL selector, CMSampleBufferRef sample)
 {
     CMSampleBufferRef processed = nuvio_enhanced_sample(receiver, sample, YES);
+    nuvio_record_submitted(receiver, processed ?: sample, YES);
     sPictureEnqueueDepth++;
     ((void (*)(id, SEL, CMSampleBufferRef))sOriginalLayerEnqueue)(
         receiver, selector, processed ?: sample);
@@ -358,6 +400,7 @@ void NuvioFrameTapStop(void)
     NuvioPictureReset();
     atomic_store_explicit(&sTargetRenderer, 0, memory_order_release);
     atomic_store_explicit(&sTargetLayer, 0, memory_order_release);
+    atomic_store(&sLastSubmittedFrame, 0);
     atomic_store(&sIsPaused, true);
     atomic_store(&sMediaSecond, -1);
     atomic_store(&sAnchorNs, 0);

@@ -33,6 +33,28 @@ require(NuvioClarity.upscale.title(width: 1920, height: 1080) == "GPU upscale + 
 require(NuvioClarity.clean.title(width: 1920, height: 1080) == "Grain reduction", "cleanup mode")
 require(NuvioClarity.off.rawValue == 0 && NuvioClarity.clean.rawValue == 1 && NuvioClarity.detail.rawValue == 2 && NuvioClarity.upscale.rawValue == 3, "native shader mode contract")
 require(!NuvioClarity.permits(gamma: "hlg", hdr: true, dolbyVision: false, width: 3840, height: 2160), "HLG protected")
+// File information navigation retains the existing first two pages.
+require(NuvioMediaInfoPage.file.moved(1) == .audio, "right opens audio")
+require(NuvioMediaInfoPage.audio.moved(1) == .pictureFormat, "right opens picture")
+require(NuvioMediaInfoPage.pictureFormat.moved(1) == .pictureColor, "right opens color")
+require(NuvioMediaInfoPage.pictureColor.moved(1) == .picturePlayback, "right opens playback")
+require(NuvioMediaInfoPage.picturePlayback.moved(1) == .picturePlayback, "right stops at last page")
+require(NuvioMediaInfoPage.picturePlayback.moved(1, wrap: true) == .file, "select cycles")
+require(NuvioMediaInfoPage.audio.moved(-1) == .file && NuvioMediaInfoPage.file.moved(-1) == .file, "left returns to file")
+require(NuvioPictureInformation.pixelLayout("p010") == "10-bit · 4:2:0 (p010)", "decoded P010 precision")
+require(NuvioPictureInformation.pixelLayout("420v") == "8-bit · 4:2:0 (420v)", "submitted NV12 precision")
+require(NuvioPictureInformation.pixelLayout("videotoolbox") == "videotoolbox", "unknown precision not invented")
+require(NuvioPictureInformation.pixelLayout(nil) == "Not reported", "missing pixel format")
+require(NuvioPictureInformation.dimensions("3840", "2160") == "3840 × 2160", "actual dimensions")
+require(NuvioPictureInformation.dimensions("NaN", "2160") == "Not reported", "invalid dimensions")
+require(NuvioPictureInformation.transfer("smpte2084") == "PQ (ST 2084)", "PQ")
+require(NuvioPictureInformation.transfer("arib-std-b67") == "HLG (ARIB B67)", "HLG")
+require(NuvioPictureInformation.nits("1000") == "1000 nits", "mastering luminance")
+require(NuvioPictureInformation.nits("0") == "Not reported", "unknown maximum light level")
+require(NuvioPictureInformation.nits("0", allowZero: true) == "0 nits", "reported mastering minimum")
+require(NuvioPictureInformation.decoder("videotoolbox-copy") == "VideoToolbox · hardware copy", "copy decoder distinguished")
+require(NuvioPictureInformation.dvLayerStatus(profile: 7, conversionMode: "auto").contains("not reconstructed"), "do not falsely claim FEL")
+require(NuvioPictureInformation.dvLayerStatus(profile: 0, conversionMode: "auto") == "Not applicable", "SDR/HDR no DV")
 let lossless = ["type": "audio", "id": "1", "lang": "eng", "codec": "truehd", "demux-channel-count": "8"]
 let stereo = ["type": "audio", "id": "2", "lang": "en", "codec": "aac", "demux-channel-count": "2"]
 let commentary = ["type": "audio", "id": "3", "lang": "eng", "title": "Director commentary", "codec": "truehd", "demux-channel-count": "8"]

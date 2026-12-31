@@ -25,6 +25,7 @@ class MpvPlayerCore: MpvPlayerCoreBase {
   #endif
 
   private(set) var nativeDisplayRequestDescription = "Display match not requested"
+  private(set) var nativeDVRequestDescription = "No Dolby Vision display request"
 
   var isPipStarting = false
 
@@ -378,6 +379,13 @@ class MpvPlayerCore: MpvPlayerCoreBase {
       let criteriaKey =
         "\(displayRange.rawValue)|\(refreshRate)|\(width)x\(height)|\(doviProfile)|\(doviLevel)|\(resolvedCompatibilityId ?? -1)"
       nativeDisplayRequestDescription = "\(displayRange.rawValue) requested · \(String(format: "%.3f", refreshRate)) Hz"
+      if displayRange == .dolbyVision {
+        let compatibility = resolvedCompatibilityId ?? (doviProfile == 8 ? 1 : 0)
+        let profile = doviProfile == 8 ? "8.\(compatibility)" : String(doviProfile)
+        nativeDVRequestDescription = "Profile \(profile)" + (doviLevel > 0 ? " · level \(doviLevel)" : "")
+      } else {
+        nativeDVRequestDescription = "No Dolby Vision display request"
+      }
       if Self.activeDisplayCriteriaKey == criteriaKey && displayManager.preferredDisplayCriteria != nil {
         return true
       }
@@ -425,6 +433,7 @@ class MpvPlayerCore: MpvPlayerCoreBase {
 
     private func clearDisplayCriteria(_ displayManager: AVDisplayManager, reason: String) {
       nativeDisplayRequestDescription = "Display match: \(reason)"
+      nativeDVRequestDescription = "No Dolby Vision display request"
       guard Self.activeDisplayCriteriaKey != nil || displayManager.preferredDisplayCriteria != nil else { return }
       displayManager.preferredDisplayCriteria = nil
       Self.activeDisplayCriteriaKey = nil
